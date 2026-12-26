@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookMarked,
+  BookOpen,
   CheckCircle2,
   Circle,
   Clock,
@@ -17,6 +18,13 @@ import {
 } from "lucide-react";
 import type { SagasResponse, SagaStatus } from "@/app/api/sagas/route";
 import {
+  CatalogData,
+  loadCatalog,
+  MatchedCatalogIssue,
+  matchSagaIssueToCatalog,
+} from "@/lib/catalog";
+import type { NextComicRef } from "@/lib/drive";
+import {
   clearSagaStatusOverrides,
   getSagaStatusOverrides,
   saveSagaStatusOverride,
@@ -26,14 +34,16 @@ interface SagasViewProps {
   sheetId: string;
   apiKey?: string;
   onSearchInDrive: (query: string) => void;
+  onOpenSagaIssue: (
+    matched: MatchedCatalogIssue,
+    displayTitle: string,
+    nextInSaga: NextComicRef | null
+  ) => void;
 }
 
 const STATUS_CYCLE: SagaStatus[] = ["Não Lido", "Lendo", "Lido", "Pulado"];
 
 function extractSearchKeyword(seriesName: string): string {
-  // Ex: "Os Vingadores v5 (2014)" -> "Vingadores"
-  // Ex: "Novos Vingadores v3 (2013)" -> "Novos Vingadores"
-  // Ex: "Guerras Secretas (2015)" -> "Guerras Secretas"
   return seriesName
     .replace(/\(\d{4}\)/g, "")
     .replace(/\bv\d+\b/gi, "")
@@ -47,8 +57,10 @@ export function SagasView({
   sheetId,
   apiKey,
   onSearchInDrive,
+  onOpenSagaIssue,
 }: SagasViewProps) {
   const [data, setData] = useState<SagasResponse | null>(null);
+  const [catalog, setCatalog] = useState<CatalogData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<string, SagaStatus>>({});
@@ -66,10 +78,11 @@ export function SagasView({
       const headers: HeadersInit = {};
       if (apiKey) headers["x-drive-api-key"] = apiKey;
 
-      const res = await fetch(
-        `/api/sagas?fileId=${encodeURIComponent(sheetId)}`,
-        { headers }
-      );
+      const [res, cat] = await Promise.all([
+        fetch(`/api/sagas?fileId=${encodeURIComponent(sheetId)}`, { headers }),
+        loadCatalog(),
+      ]);
+
       const json = await res.json();
       if (!res.ok) {
         setError(json.error || "Erro ao carregar a planilha de Sagas.");
@@ -77,6 +90,7 @@ export function SagasView({
         return;
       }
       setData(json as SagasResponse);
+      setCatalog(cat);
       setOverrides(getSagaStatusOverrides(sheetId));
     } catch {
       setError("Erro de conexão ao buscar a planilha de Sagas.");
@@ -95,23 +109,23 @@ export function SagasView({
     return data.issues.map((issue) => ({
       ...issue,
       effectiveStatus: overrides[`main-${issue.order}`] || issue.status,
+      matched: matchSagaIssueToCatalog(issue.series, issue.issue, catalog),
     }));
-  }, [data, overrides]);
+  }, [data, overrides, catalog]);
 
   const effectiveExtras = useMemo(() => {
     if (!data) return [];
     return data.extras.map((extra) => ({
       ...extra,
       effectiveStatus: overrides[extra.id] || extra.status,
+      matched: matchSagaIssueToCatalog(extra.series, extra.issue, catalog),
     }));
-  }, [data, overrides]);
+  }, [data, overrides, catalog]);
 
   const stats = useMemo(() => {
     const mainOnly = effectiveIssues.filter((i) => i.type === "Principal");
     const readCount = mainOnly.filter((i) => i.effectiveStatus === "Lido").length;
-    const readingCount = mainOnly.filter(
-      (i) => i.effectiveStatus === "Lendo"
-    ).length;
+    const matchedCount = effectiveIssues.filter((i) => Boolean(i.matched)).length;
     const total = mainOnly.length;
     const pct = total > 0 ? Math.round((readCount / total) * 1000) / 10 : 0;
 
@@ -131,7 +145,7 @@ export function SagasView({
       };
     });
 
-    return { total, readCount, readingCount, pct, nextUp, byAct };
+    return { total, readCount, matchedCount, pct, nextUp, byAct };
   }, [effectiveIssues, data]);
 
   const filteredIssues = useMemo(() => {
@@ -155,6 +169,24 @@ export function SagasView({
     const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
     const updated = saveSagaStatusOverride(sheetId, key, next);
     setOverrides(updated);
+  };
+
+  // Encontrar próxima edição da saga que existe no Drive para auto-avançar no leitor!
+  const findNextMatchedInSaga = (currentOrder: number): NextComicRef | null => {
+    const nextItem = effectiveIssues.find(
+      (i) => i.order > currentOrder && Boolean(i.matched)
+    );
+    if (!nextItem?.matched) return null;
+    const { file, series } = nextItem.matched;
+    return {
+      id: file.id,
+      title: `${nextItem.series} ${nextItem.issue}`,
+      format: file.f,
+      fileSize: file.s || undefined,
+      hasThumbnail: Boolean(file.t),
+      folderId: series.id,
+      folderName: series.title,
+    };
   };
 
   const renderStatusBadge = (status: SagaStatus) => {
@@ -194,7 +226,7 @@ export function SagasView({
     return (
       <div className="py-20 flex flex-col items-center justify-center gap-3 text-zinc-400">
         <Loader2 className="w-8 h-8 text-red-500 animate-spin" />
-        <p className="text-sm">Sincronizando guia de Sagas...</p>
+        <p className="text-sm">Sincronizando guia de Sagas com o acervo...</p>
       </div>
     );
   }
@@ -222,9 +254,16 @@ export function SagasView({
       <section className="rounded-2xl bg-gradient-to-br from-zinc-900 via-zinc-900 to-red-950/35 border border-zinc-800 p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-red-400">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Ordem Cronológica</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-red-400">
+                <Sparkles className="w-3.5 h-3.5" />
+                Ordem Cronológica
+              </span>
+              {stats.matchedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-400">
+                  {stats.matchedCount}/{effectiveIssues.length} vinculadas ao Drive
+                </span>
+              )}
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-white leading-tight">
               {data.title}
@@ -283,15 +322,32 @@ export function SagasView({
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() =>
-                  onSearchInDrive(extractSearchKeyword(stats.nextUp!.series))
-                }
-                className="flex items-center gap-1.5 px-3.5 h-9 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold active:scale-95 transition"
-              >
-                <Search className="w-3.5 h-3.5" />
-                <span>Buscar no Drive</span>
-              </button>
+              {stats.nextUp.matched ? (
+                <button
+                  onClick={() =>
+                    onOpenSagaIssue(
+                      stats.nextUp!.matched!,
+                      `${stats.nextUp!.series} ${stats.nextUp!.issue}`,
+                      findNextMatchedInSaga(stats.nextUp!.order)
+                    )
+                  }
+                  className="flex items-center gap-1.5 px-4 h-9 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold active:scale-95 transition shadow-lg shadow-red-600/20"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Ler agora</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() =>
+                    onSearchInDrive(extractSearchKeyword(stats.nextUp!.series))
+                  }
+                  className="flex items-center gap-1.5 px-3.5 h-9 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold active:scale-95 transition"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>Buscar no Drive</span>
+                </button>
+              )}
+
               <button
                 onClick={() =>
                   cycleStatus(
@@ -301,14 +357,14 @@ export function SagasView({
                 }
                 className="px-3 h-9 rounded-xl bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 active:scale-95 transition"
               >
-                Marcar status
+                Status
               </button>
             </div>
           </div>
         )}
       </section>
 
-      {/* Progresso por Ato (funciona como filtro rápido) */}
+      {/* Progresso por Ato */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
@@ -410,9 +466,6 @@ export function SagasView({
               {label}
             </button>
           ))}
-          <span className="ml-auto text-[11px] text-zinc-500">
-            Toque no status para alternar
-          </span>
         </div>
       )}
 
@@ -424,7 +477,7 @@ export function SagasView({
               key={item.order}
               className={`rounded-xl border p-3.5 flex items-start gap-3 transition ${
                 item.effectiveStatus === "Lido"
-                  ? "bg-zinc-900/45 border-zinc-800/60 opacity-80"
+                  ? "bg-zinc-900/45 border-zinc-800/60 opacity-85"
                   : "bg-zinc-900/90 border-zinc-800"
               }`}
             >
@@ -469,15 +522,31 @@ export function SagasView({
                     {renderStatusBadge(item.effectiveStatus)}
                   </button>
 
-                  <button
-                    onClick={() =>
-                      onSearchInDrive(extractSearchKeyword(item.series))
-                    }
-                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition"
-                  >
-                    <Search className="w-3 h-3 text-red-400" />
-                    Abrir no Drive
-                  </button>
+                  {item.matched ? (
+                    <button
+                      onClick={() =>
+                        onOpenSagaIssue(
+                          item.matched!,
+                          `${item.series} ${item.issue}`,
+                          findNextMatchedInSaga(item.order)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-red-600 hover:bg-red-500 text-white transition active:scale-95"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      Ler agora
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() =>
+                        onSearchInDrive(extractSearchKeyword(item.series))
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition"
+                    >
+                      <Search className="w-3 h-3 text-zinc-400" />
+                      Buscar no Drive
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -508,22 +577,38 @@ export function SagasView({
               {extra.notes && (
                 <p className="text-xs text-zinc-400">{extra.notes}</p>
               )}
-              <div className="pt-1 flex items-center gap-2">
+              <div className="pt-1 flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => cycleStatus(extra.id, extra.effectiveStatus)}
                   className="active:scale-95 transition"
                 >
                   {renderStatusBadge(extra.effectiveStatus)}
                 </button>
-                <button
-                  onClick={() =>
-                    onSearchInDrive(extractSearchKeyword(extra.series))
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition"
-                >
-                  <Search className="w-3 h-3 text-red-400" />
-                  Abrir no Drive
-                </button>
+                {extra.matched ? (
+                  <button
+                    onClick={() =>
+                      onOpenSagaIssue(
+                        extra.matched!,
+                        `${extra.series} — ${extra.issue}`,
+                        null
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-red-600 hover:bg-red-500 text-white transition"
+                  >
+                    <BookOpen className="w-3 h-3" />
+                    Ler agora
+                  </button>
+                ) : (
+                  <button
+                    onClick={() =>
+                      onSearchInDrive(extractSearchKeyword(extra.series))
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition"
+                  >
+                    <Search className="w-3 h-3 text-red-400" />
+                    Buscar no Drive
+                  </button>
+                )}
               </div>
             </div>
           ))}

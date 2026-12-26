@@ -64,6 +64,8 @@ import {
 import { fetchWithProgress } from "@/lib/comicArchive";
 import { ComicBookReader, ComicSource } from "@/components/ComicBookReader";
 import { SagasView } from "@/components/SagasView";
+import { CatalogBrowser } from "@/components/CatalogBrowser";
+import type { CatalogFile, CatalogSeries, MatchedCatalogIssue } from "@/lib/catalog";
 import type { SearchResultFolder } from "@/app/api/drive/search/route";
 
 type ActiveTab = "library" | "sagas" | "favorites" | "search";
@@ -92,6 +94,7 @@ const QUICK_SEARCH_TAGS = [
 
 export function HqLibrary() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("library");
+  const [libraryView, setLibraryView] = useState<"catalog" | "drive">("catalog");
 
   const [apiKey, setApiKey] = useState("");
   const [rootFolderId, setRootFolderId] = useState(DEFAULT_FOLDER_ID);
@@ -554,6 +557,7 @@ export function HqLibrary() {
 
   const handleJumpToFolder = (folderId: string, folderName?: string) => {
     setActiveTab("library");
+    setLibraryView("drive");
     setFolderFilter("");
     if (folderId === rootFolderId) {
       setBreadcrumbs([]);
@@ -564,6 +568,52 @@ export function HqLibrary() {
       ]);
     }
     setCurrentFolderId(folderId);
+  };
+
+  const handleOpenCatalogFile = (
+    file: CatalogFile,
+    series: CatalogSeries,
+    nextComic: NextComicRef | null
+  ) => {
+    const saved = progressMap.get(file.id);
+    setActiveComic({
+      source: {
+        type: "drive",
+        id: file.id,
+        title: `${series.title} — ${cleanComicTitle(file.n)}`,
+        format: file.f,
+        fileSize: file.s || undefined,
+        apiKey: apiKey || undefined,
+        hasThumbnail: Boolean(file.t),
+        folderId: series.id,
+        folderName: series.title,
+      },
+      initialPage: saved?.currentPage || 1,
+      nextComic,
+    });
+  };
+
+  const handleOpenSagaIssue = (
+    matched: MatchedCatalogIssue,
+    displayTitle: string,
+    nextInSaga: NextComicRef | null
+  ) => {
+    const saved = progressMap.get(matched.file.id);
+    setActiveComic({
+      source: {
+        type: "drive",
+        id: matched.file.id,
+        title: displayTitle,
+        format: matched.file.f,
+        fileSize: matched.file.s || undefined,
+        apiKey: apiKey || undefined,
+        hasThumbnail: Boolean(matched.file.t),
+        folderId: matched.series.id,
+        folderName: matched.series.title,
+      },
+      initialPage: saved?.currentPage || 1,
+      nextComic: nextInSaga,
+    });
   };
 
   const handleSearchFromSagas = (query: string) => {
@@ -830,7 +880,63 @@ export function HqLibrary() {
               </section>
             )}
 
-            {/* Breadcrumbs + Filtro + Ocultar Lidos */}
+            {/* Seletor: Catálogo Organizado vs Pastas do Drive */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex p-1 rounded-xl bg-zinc-900 border border-zinc-800">
+                <button
+                  onClick={() => setLibraryView("catalog")}
+                  className={`px-3.5 h-8 rounded-lg text-xs font-semibold transition ${
+                    libraryView === "catalog"
+                      ? "bg-red-600 text-white shadow"
+                      : "text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  Catálogo por Eras
+                </button>
+                <button
+                  onClick={() => setLibraryView("drive")}
+                  className={`px-3.5 h-8 rounded-lg text-xs font-semibold transition ${
+                    libraryView === "drive"
+                      ? "bg-red-600 text-white shadow"
+                      : "text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  Pastas do Drive
+                </button>
+              </div>
+            </div>
+
+            {libraryView === "catalog" && (
+              <CatalogBrowser
+                apiKey={apiKey || undefined}
+                readIdSet={readIdSet}
+                favoriteIdSet={favoriteIdSet}
+                onToggleFavoriteFolder={(id, name) =>
+                  setFavorites(toggleFavorite({ id, name, type: "folder" }))
+                }
+                onToggleFavoriteFile={(file, series) =>
+                  setFavorites(
+                    toggleFavorite({
+                      id: file.id,
+                      name: `${series.title} — ${file.n}`,
+                      type: "file",
+                      format: file.f,
+                      size: file.s ? String(file.s) : undefined,
+                      hasThumbnail: Boolean(file.t),
+                      folderId: series.id,
+                    })
+                  )
+                }
+                onToggleRead={(fileId, currentlyRead) =>
+                  setReadIds(markComicAsRead(fileId, !currentlyRead))
+                }
+                onOpenCatalogFile={handleOpenCatalogFile}
+              />
+            )}
+
+            {/* Breadcrumbs + Filtro + Ocultar Lidos (Modo Pastas do Drive) */}
+            {libraryView === "drive" && (
+              <>
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <nav
@@ -1253,6 +1359,8 @@ export function HqLibrary() {
                 )}
               </div>
             )}
+              </>
+            )}
           </div>
         )}
 
@@ -1262,6 +1370,7 @@ export function HqLibrary() {
             sheetId={sagasSheetId}
             apiKey={apiKey || undefined}
             onSearchInDrive={handleSearchFromSagas}
+            onOpenSagaIssue={handleOpenSagaIssue}
           />
         )}
 

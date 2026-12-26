@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "index:drive": "node scripts/index-drive.mjs"
   },
   "dependencies": {
     "jszip": "^3.10.2",
