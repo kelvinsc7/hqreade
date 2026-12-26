@@ -1,8 +1,22 @@
-import { DEFAULT_FOLDER_ID, ReadingProgress } from "@/lib/drive";
+import {
+  DEFAULT_FOLDER_ID,
+  DEFAULT_SAGAS_SHEET_ID,
+  FavoriteItem,
+  NextComicRef,
+  ReadingProgress,
+} from "@/lib/drive";
+import type { SagaStatus } from "@/app/api/sagas/route";
 
 const KEY_API = "hqread_drive_api_key";
 const KEY_ROOT_FOLDER = "hqread_root_folder_id";
+const KEY_SAGAS_SHEET = "hqread_sagas_sheet_id";
 const KEY_PROGRESS = "hqread_reading_progress";
+const KEY_READ_IDS = "hqread_read_comic_ids";
+const KEY_FAVORITES = "hqread_favorites";
+const KEY_SAGA_OVERRIDES = "hqread_saga_status_overrides";
+const KEY_READER_MODE = "hqread_reader_mode";
+
+export type ReaderMode = "book" | "scroll";
 
 function isBrowser(): boolean {
   return typeof window !== "undefined";
@@ -38,6 +52,34 @@ export function saveRootFolderId(folderId: string): void {
   }
 }
 
+export function getSavedSagasSheetId(): string {
+  if (!isBrowser()) return DEFAULT_SAGAS_SHEET_ID;
+  return window.localStorage.getItem(KEY_SAGAS_SHEET) || DEFAULT_SAGAS_SHEET_ID;
+}
+
+export function saveSagasSheetId(sheetId: string): void {
+  if (!isBrowser()) return;
+  const cleaned = sheetId.trim();
+  if (cleaned) {
+    window.localStorage.setItem(KEY_SAGAS_SHEET, cleaned);
+  } else {
+    window.localStorage.removeItem(KEY_SAGAS_SHEET);
+  }
+}
+
+export function getSavedReaderMode(): ReaderMode {
+  if (!isBrowser()) return "book";
+  const val = window.localStorage.getItem(KEY_READER_MODE);
+  return val === "scroll" ? "scroll" : "book";
+}
+
+export function saveReaderMode(mode: ReaderMode): void {
+  if (!isBrowser()) return;
+  window.localStorage.setItem(KEY_READER_MODE, mode);
+}
+
+/* ==================== PROGRESSO DE LEITURA ==================== */
+
 export function getReadingProgressList(): ReadingProgress[] {
   if (!isBrowser()) return [];
   try {
@@ -59,7 +101,7 @@ export function saveReadingProgress(entry: ReadingProgress): void {
   if (!isBrowser()) return;
   try {
     const list = getReadingProgressList().filter((item) => item.id !== entry.id);
-    const updated = [entry, ...list].slice(0, 30);
+    const updated = [entry, ...list].slice(0, 40);
     window.localStorage.setItem(KEY_PROGRESS, JSON.stringify(updated));
   } catch {
     // Ignore quota errors
@@ -74,4 +116,161 @@ export function removeReadingProgress(id: string): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+/**
+ * Marca uma HQ como concluída e, se houver uma próxima edição na sequência da pasta,
+ * promove automaticamente a próxima edição para o topo de "Continuar lendo".
+ */
+export function markComicCompletedAndQueueNext(
+  finishedId: string,
+  finishedTitle: string,
+  nextComic?: NextComicRef | null
+): void {
+  if (!isBrowser()) return;
+
+  markComicAsRead(finishedId, true);
+
+  if (nextComic) {
+    // Remover a edição recém-terminada da fila ativa e colocar a próxima no topo
+    const filtered = getReadingProgressList().filter(
+      (item) => item.id !== finishedId && item.id !== nextComic.id
+    );
+
+    const nextEntry: ReadingProgress = {
+      id: nextComic.id,
+      title: nextComic.title,
+      source: "drive",
+      format: nextComic.format,
+      fileSize: nextComic.fileSize,
+      currentPage: 1,
+      totalPages: 0,
+      lastReadAt: Date.now(),
+      hasThumbnail: nextComic.hasThumbnail,
+      folderId: nextComic.folderId,
+      folderName: nextComic.folderName,
+      completed: false,
+      upNextFrom: finishedTitle,
+    };
+
+    try {
+      window.localStorage.setItem(
+        KEY_PROGRESS,
+        JSON.stringify([nextEntry, ...filtered].slice(0, 40))
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  } else {
+    // Se era a última edição da pasta, apenas marca completed = true
+    const list = getReadingProgressList().map((item) =>
+      item.id === finishedId ? { ...item, completed: true } : item
+    );
+    try {
+      window.localStorage.setItem(KEY_PROGRESS, JSON.stringify(list));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+/* ==================== HQs LIDAS ==================== */
+
+export function getReadComicIds(): string[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_READ_IDS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as string[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function markComicAsRead(id: string, isRead: boolean): string[] {
+  if (!isBrowser()) return [];
+  const set = new Set(getReadComicIds());
+  if (isRead) {
+    set.add(id);
+  } else {
+    set.delete(id);
+  }
+  const updated = Array.from(set);
+  try {
+    window.localStorage.setItem(KEY_READ_IDS, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+/* ==================== FAVORITOS ==================== */
+
+export function getFavorites(): FavoriteItem[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_FAVORITES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as FavoriteItem[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.sort((a, b) => b.addedAt - a.addedAt);
+  } catch {
+    return [];
+  }
+}
+
+export function toggleFavorite(item: Omit<FavoriteItem, "addedAt">): FavoriteItem[] {
+  if (!isBrowser()) return [];
+  const current = getFavorites();
+  const exists = current.some((f) => f.id === item.id);
+  const updated = exists
+    ? current.filter((f) => f.id !== item.id)
+    : [{ ...item, addedAt: Date.now() }, ...current];
+
+  try {
+    window.localStorage.setItem(KEY_FAVORITES, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+/* ==================== STATUS LOCAL DAS SAGAS ==================== */
+
+export function getSagaStatusOverrides(
+  fileId: string
+): Record<string, SagaStatus> {
+  if (!isBrowser()) return {};
+  try {
+    const raw = window.localStorage.getItem(`${KEY_SAGA_OVERRIDES}:${fileId}`);
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, SagaStatus>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSagaStatusOverride(
+  fileId: string,
+  issueKey: string,
+  status: SagaStatus
+): Record<string, SagaStatus> {
+  if (!isBrowser()) return {};
+  const current = getSagaStatusOverrides(fileId);
+  const updated = { ...current, [issueKey]: status };
+  try {
+    window.localStorage.setItem(
+      `${KEY_SAGA_OVERRIDES}:${fileId}`,
+      JSON.stringify(updated)
+    );
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function clearSagaStatusOverrides(fileId: string): void {
+  if (!isBrowser()) return;
+  window.localStorage.removeItem(`${KEY_SAGA_OVERRIDES}:${fileId}`);
 }

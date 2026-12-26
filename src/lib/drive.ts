@@ -2,6 +2,10 @@ export const DEFAULT_FOLDER_ID =
   process.env.NEXT_PUBLIC_DEFAULT_DRIVE_FOLDER_ID ||
   "1wE5ePfzZkIHa-RADBEpkB_FWAJowI2K6";
 
+export const DEFAULT_SAGAS_SHEET_ID =
+  process.env.NEXT_PUBLIC_DEFAULT_SAGAS_SHEET_ID ||
+  "1ZICagg4oeYOseHw2jeSxTbmF_nJFnYYn";
+
 export type ComicFormat = "pdf" | "cbr" | "cbz";
 
 export interface DriveFolderMeta {
@@ -26,10 +30,20 @@ export interface DriveFolderResponse {
   hasServerKey: boolean;
 }
 
+export interface NextComicRef {
+  id: string;
+  title: string;
+  format: ComicFormat;
+  fileSize?: number;
+  hasThumbnail?: boolean;
+  folderId?: string;
+  folderName?: string;
+}
+
 export interface ReadingProgress {
   id: string;
   title: string;
-  source: "drive" | "local";
+  source: "drive" | "local" | "offline";
   format?: ComicFormat;
   fileSize?: number;
   currentPage: number;
@@ -37,6 +51,21 @@ export interface ReadingProgress {
   lastReadAt: number;
   hasThumbnail?: boolean;
   folderId?: string;
+  folderName?: string;
+  completed?: boolean;
+  /** Quando o usuário conclui a edição anterior, a próxima entra na fila com esse rótulo */
+  upNextFrom?: string;
+}
+
+export interface FavoriteItem {
+  id: string;
+  name: string;
+  type: "folder" | "file";
+  format?: ComicFormat;
+  size?: string;
+  hasThumbnail?: boolean;
+  folderId?: string;
+  addedAt: number;
 }
 
 export function detectComicFormat(
@@ -75,19 +104,40 @@ export function extractDriveFolderId(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Padrão: /folders/<ID>
   const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
   if (folderMatch?.[1]) {
     return folderMatch[1];
   }
 
-  // Padrão: ?id=<ID> ou &id=<ID>
   const queryMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (queryMatch?.[1]) {
     return queryMatch[1];
   }
 
-  // ID puro do Google Drive
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+/**
+ * Extrai o ID de uma planilha do Google Sheets ou arquivo do Drive.
+ */
+export function extractGoogleSheetId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const sheetMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (sheetMatch?.[1]) {
+    return sheetMatch[1];
+  }
+
+  const queryMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (queryMatch?.[1]) {
+    return queryMatch[1];
+  }
+
   if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) {
     return trimmed;
   }

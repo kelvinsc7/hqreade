@@ -3,25 +3,36 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   BookOpen,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Loader2,
   Maximize2,
   Minimize2,
+  ScrollText,
+  WifiOff,
+  X,
   ZoomIn,
   ZoomOut,
-  X,
 } from "lucide-react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { PageFlip } from "page-flip";
-import type { ComicFormat } from "@/lib/drive";
+import type { ComicFormat, NextComicRef } from "@/lib/drive";
 import {
   extractComicArchive,
   ExtractedComicPage,
   fetchWithProgress,
 } from "@/lib/comicArchive";
-import { saveReadingProgress } from "@/lib/storage";
+import { getOfflineComic } from "@/lib/offlineCache";
+import {
+  getSavedReaderMode,
+  markComicCompletedAndQueueNext,
+  ReaderMode,
+  saveReaderMode,
+  saveReadingProgress,
+} from "@/lib/storage";
 
 export type ComicSource =
   | {
@@ -33,6 +44,7 @@ export type ComicSource =
       apiKey?: string;
       hasThumbnail?: boolean;
       folderId?: string;
+      folderName?: string;
     }
   | {
       type: "local";
@@ -45,6 +57,8 @@ export type ComicSource =
 interface ComicBookReaderProps {
   source: ComicSource;
   initialPage?: number;
+  nextComic?: NextComicRef | null;
+  onOpenNext?: (next: NextComicRef) => void;
   onClose: () => void;
 }
 
@@ -61,6 +75,8 @@ function loadImageElement(url: string): Promise<HTMLImageElement> {
 export function ComicBookReader({
   source,
   initialPage = 1,
+  nextComic = null,
+  onOpenNext,
   onClose,
 }: ComicBookReaderProps) {
   const [numPages, setNumPages] = useState(0);
@@ -70,23 +86,35 @@ export function ComicBookReader({
   const [loadProgress, setLoadProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showHud, setShowHud] = useState(true);
+  const [readerMode, setReaderMode] = useState<ReaderMode>("book");
   const [zoomMode, setZoomMode] = useState(false);
   const [zoomScale, setZoomScale] = useState(1.8);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [pageRatio, setPageRatio] = useState(0.66); // Proporção padrão de HQ americana
+  const [isOfflinePlayback, setIsOfflinePlayback] = useState(false);
+  const [pageRatio, setPageRatio] = useState(0.66);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [dismissedEndBanner, setDismissedEndBanner] = useState(false);
 
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const archivePagesRef = useRef<ExtractedComicPage[]>([]);
+  const offlineBlobUrlRef = useRef<string | null>(null);
   const bookContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const flipBookRef = useRef<PageFlip | null>(null);
   const pageCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
+  const scrollCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderedPagesRef = useRef<Set<number>>(new Set());
   const renderingPagesRef = useRef<Set<number>>(new Set());
+  const scrollRenderedRef = useRef<Set<number>>(new Set());
+  const scrollRenderingRef = useRef<Set<number>>(new Set());
+  const completedTriggeredRef = useRef(false);
   const zoomCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const readerRootRef = useRef<HTMLDivElement | null>(null);
 
-  // Acompanhar tamanho da tela (retrato vs paisagem)
+  useEffect(() => {
+    setReaderMode(getSavedReaderMode());
+  }, []);
+
   useEffect(() => {
     const updateSize = () => {
       setViewport({
@@ -99,11 +127,15 @@ export function ComicBookReader({
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  // Carregar HQ (PDF via pdf.js ou CBR/CBZ via WASM UnRAR / JSZip)
+  // Carregar HQ (Offline cache -> PDF via pdf.js ou CBR/CBZ via WASM UnRAR / JSZip)
   useEffect(() => {
     let cancelled = false;
     let activePdfTask: { destroy: () => Promise<void> } | null = null;
     const abortController = new AbortController();
+    completedTriggeredRef.current = false;
+    setDismissedEndBanner(false);
+    setZoomMode(false);
+    setIsOfflinePlayback(false);
 
     async function loadComic() {
       setLoading(true);
@@ -111,29 +143,52 @@ export function ComicBookReader({
       setLoadProgress(null);
       renderedPagesRef.current.clear();
       renderingPagesRef.current.clear();
+      scrollRenderedRef.current.clear();
+      scrollRenderingRef.current.clear();
 
-      // Revogar URLs de arquivos CBR/CBZ anteriores
       for (const page of archivePagesRef.current) {
         URL.revokeObjectURL(page.url);
       }
       archivePagesRef.current = [];
+      if (offlineBlobUrlRef.current) {
+        URL.revokeObjectURL(offlineBlobUrlRef.current);
+        offlineBlobUrlRef.current = null;
+      }
       pdfDocRef.current = null;
 
       try {
+        // Verificar se existe cópia salva offline no IndexedDB
+        let offlineRecord = null;
+        if (source.type === "drive") {
+          offlineRecord = await getOfflineComic(source.id);
+        }
+
+        if (cancelled) return;
+
+        let localOverrideUrl: string | null = null;
+        if (offlineRecord) {
+          localOverrideUrl = URL.createObjectURL(offlineRecord.blob);
+          offlineBlobUrlRef.current = localOverrideUrl;
+          setIsOfflinePlayback(true);
+        }
+
         if (source.format === "pdf") {
-          setLoadStatus("Abrindo PDF...");
+          setLoadStatus(
+            localOverrideUrl ? "Abrindo PDF offline..." : "Abrindo PDF..."
+          );
           const pdfjsLib = await import("pdfjs-dist");
           pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
           let docParams: Parameters<typeof pdfjsLib.getDocument>[0];
 
-          if (source.type === "drive") {
+          if (localOverrideUrl) {
+            docParams = { url: localOverrideUrl };
+          } else if (source.type === "drive") {
             const pdfUrl = `/api/drive/file/${encodeURIComponent(source.id)}`;
             const headers = source.apiKey
               ? { "x-drive-api-key": source.apiKey }
               : undefined;
 
-            // Descobrir tamanho total do PDF para ativar Range Requests imediatos (sem baixar 100% antes)
             let pdfLength = source.fileSize;
             if (!pdfLength || pdfLength <= 0) {
               try {
@@ -163,9 +218,7 @@ export function ComicBookReader({
               disableRange: false,
             } as Parameters<typeof pdfjsLib.getDocument>[0];
           } else {
-            docParams = {
-              url: source.fileUrl,
-            };
+            docParams = { url: source.fileUrl };
           }
 
           const loadingTask = pdfjsLib.getDocument(docParams);
@@ -204,24 +257,30 @@ export function ComicBookReader({
           setLoading(false);
         } else {
           // CBR ou CBZ
-          setLoadStatus(`Baixando ${source.format.toUpperCase()}...`);
-          const targetUrl =
-            source.type === "drive"
-              ? `/api/drive/file/${encodeURIComponent(source.id)}`
-              : source.fileUrl;
-          const headers =
-            source.type === "drive" && source.apiKey
-              ? { "x-drive-api-key": source.apiKey }
-              : undefined;
+          let buffer: ArrayBuffer;
+          if (offlineRecord) {
+            setLoadStatus(`Abrindo ${source.format.toUpperCase()} offline...`);
+            buffer = await offlineRecord.blob.arrayBuffer();
+          } else {
+            setLoadStatus(`Baixando ${source.format.toUpperCase()}...`);
+            const targetUrl =
+              source.type === "drive"
+                ? `/api/drive/file/${encodeURIComponent(source.id)}`
+                : source.fileUrl;
+            const headers =
+              source.type === "drive" && source.apiKey
+                ? { "x-drive-api-key": source.apiKey }
+                : undefined;
 
-          const buffer = await fetchWithProgress(
-            targetUrl,
-            headers,
-            (pct) => {
-              if (!cancelled) setLoadProgress(pct);
-            },
-            abortController.signal
-          );
+            buffer = await fetchWithProgress(
+              targetUrl,
+              headers,
+              (pct) => {
+                if (!cancelled) setLoadProgress(pct);
+              },
+              abortController.signal
+            );
+          }
 
           if (cancelled) return;
 
@@ -242,7 +301,6 @@ export function ComicBookReader({
 
           archivePagesRef.current = pages;
 
-          // Descobrir proporção real da capa (página 1)
           try {
             const firstImg = await loadImageElement(pages[0].url);
             if (firstImg.naturalWidth > 0 && firstImg.naturalHeight > 0) {
@@ -282,10 +340,14 @@ export function ComicBookReader({
         URL.revokeObjectURL(page.url);
       }
       archivePagesRef.current = [];
+      if (offlineBlobUrlRef.current) {
+        URL.revokeObjectURL(offlineBlobUrlRef.current);
+        offlineBlobUrlRef.current = null;
+      }
     };
   }, [source, initialPage]);
 
-  // Calcular dimensões ideais da página do livro para a tela atual
+  // Calcular dimensões ideais da página do livro
   const isDoublePage = viewport.width >= 900 && viewport.width > viewport.height;
   const maxBookHeight = Math.max(320, viewport.height - 24);
   const maxSingleWidth = isDoublePage
@@ -300,8 +362,65 @@ export function ComicBookReader({
     pageHeight = Math.floor(pageWidth / pageRatio);
   }
 
-  // Renderizar uma página específica (PDF ou imagem CBR/CBZ) no seu <canvas>
-  const renderPageToCanvas = useCallback(
+  // Helper genérico para renderizar uma página em um canvas alvo
+  const drawPageToTargetCanvas = useCallback(
+    async (pageNumber: number, canvas: HTMLCanvasElement, targetCssWidth: number) => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      if (source.format === "pdf") {
+        const pdf = pdfDocRef.current;
+        if (!pdf) return false;
+
+        const page = await pdf.getPage(pageNumber);
+        const baseVp = page.getViewport({ scale: 1 });
+        const targetWidth = Math.max(targetCssWidth, 320) * dpr;
+        const scale = targetWidth / baseVp.width;
+        const scaledVp = page.getViewport({ scale });
+
+        canvas.width = Math.floor(scaledVp.width);
+        canvas.height = Math.floor(scaledVp.height);
+
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (!ctx) return false;
+
+        ctx.fillStyle = "#111111";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({
+          canvas,
+          canvasContext: ctx,
+          viewport: scaledVp,
+        }).promise;
+        return true;
+      } else {
+        const archivePage = archivePagesRef.current[pageNumber - 1];
+        if (!archivePage) return false;
+
+        const img = await loadImageElement(archivePage.url);
+        const targetWidth = Math.min(
+          img.naturalWidth,
+          Math.max(targetCssWidth, 360) * dpr
+        );
+        const scale = targetWidth / img.naturalWidth;
+        const targetHeight = Math.floor(img.naturalHeight * scale);
+
+        canvas.width = Math.floor(targetWidth);
+        canvas.height = targetHeight;
+
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (!ctx) return false;
+
+        ctx.fillStyle = "#111111";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        return true;
+      }
+    },
+    [source.format]
+  );
+
+  // Renderização para o Modo Livro 3D
+  const renderBookPage = useCallback(
     async (pageNumber: number) => {
       const canvas = pageCanvasesRef.current.get(pageNumber);
       if (!canvas) return;
@@ -313,70 +432,18 @@ export function ComicBookReader({
       }
 
       renderingPagesRef.current.add(pageNumber);
-
       try {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-
-        if (source.format === "pdf") {
-          const pdf = pdfDocRef.current;
-          if (!pdf) return;
-
-          const page = await pdf.getPage(pageNumber);
-          const baseVp = page.getViewport({ scale: 1 });
-          const targetWidth = Math.max(pageWidth, 320) * dpr;
-          const scale = targetWidth / baseVp.width;
-          const scaledVp = page.getViewport({ scale });
-
-          canvas.width = Math.floor(scaledVp.width);
-          canvas.height = Math.floor(scaledVp.height);
-
-          const ctx = canvas.getContext("2d", { alpha: false });
-          if (!ctx) return;
-
-          ctx.fillStyle = "#111111";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-          await page.render({
-            canvas,
-            canvasContext: ctx,
-            viewport: scaledVp,
-          }).promise;
-
-          renderedPagesRef.current.add(pageNumber);
-        } else {
-          const archivePage = archivePagesRef.current[pageNumber - 1];
-          if (!archivePage) return;
-
-          const img = await loadImageElement(archivePage.url);
-          const targetWidth = Math.min(
-            img.naturalWidth,
-            Math.max(pageWidth, 360) * dpr
-          );
-          const scale = targetWidth / img.naturalWidth;
-          const targetHeight = Math.floor(img.naturalHeight * scale);
-
-          canvas.width = Math.floor(targetWidth);
-          canvas.height = targetHeight;
-
-          const ctx = canvas.getContext("2d", { alpha: false });
-          if (!ctx) return;
-
-          ctx.fillStyle = "#111111";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-          renderedPagesRef.current.add(pageNumber);
-        }
+        const ok = await drawPageToTargetCanvas(pageNumber, canvas, pageWidth);
+        if (ok) renderedPagesRef.current.add(pageNumber);
       } catch (err) {
         console.warn(`Erro ao renderizar página ${pageNumber}:`, err);
       } finally {
         renderingPagesRef.current.delete(pageNumber);
       }
     },
-    [pageWidth, source.format]
+    [drawPageToTargetCanvas, pageWidth]
   );
 
-  // Renderizar janela de páginas próximas e liberar memória das distantes
   const renderWindowAround = useCallback(
     (centerPage: number) => {
       if (!numPages) return;
@@ -384,7 +451,7 @@ export function ComicBookReader({
       const maxRender = Math.min(numPages, centerPage + 3);
 
       for (let p = minRender; p <= maxRender; p++) {
-        renderPageToCanvas(p);
+        renderBookPage(p);
       }
 
       for (const renderedPage of Array.from(renderedPagesRef.current)) {
@@ -398,10 +465,10 @@ export function ComicBookReader({
         }
       }
     },
-    [numPages, renderPageToCanvas]
+    [numPages, renderBookPage]
   );
 
-  // Inicializar StPageFlip (efeito realista de virar página de livro)
+  // Inicializar StPageFlip no Modo Livro 3D
   useEffect(() => {
     if (
       loading ||
@@ -409,7 +476,8 @@ export function ComicBookReader({
       numPages === 0 ||
       !bookContainerRef.current ||
       viewport.width === 0 ||
-      zoomMode
+      zoomMode ||
+      readerMode !== "book"
     ) {
       return;
     }
@@ -465,7 +533,7 @@ export function ComicBookReader({
         usePortrait: !isDoublePage,
         startPage: startIdx,
         drawShadow: true,
-        flippingTime: 550,
+        flippingTime: 500,
         swipeDistance: 25,
         clickEventForward: false,
         showPageCorners: true,
@@ -492,37 +560,140 @@ export function ComicBookReader({
         try {
           instance.destroy();
         } catch {
-          // Ignore cleanup errors
+          // Ignore cleanup
         }
       }
       flipBookRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, error, numPages, pageWidth, pageHeight, isDoublePage, zoomMode]);
+  }, [loading, error, numPages, pageWidth, pageHeight, isDoublePage, zoomMode, readerMode]);
 
-  // Renderizar páginas vizinhas e salvar progresso
+  // Modo Contínuo (Scroll vertical com lazy loading via IntersectionObserver)
+  useEffect(() => {
+    if (
+      loading ||
+      error ||
+      numPages === 0 ||
+      zoomMode ||
+      readerMode !== "scroll" ||
+      !scrollContainerRef.current
+    ) {
+      return;
+    }
+
+    const container = scrollContainerRef.current;
+    scrollRenderedRef.current.clear();
+    scrollRenderingRef.current.clear();
+
+    // Ir até a página atual ao entrar no modo scroll
+    const initialEl = container.querySelector(
+      `[data-scroll-page="${currentPage}"]`
+    ) as HTMLElement | null;
+    if (initialEl) {
+      initialEl.scrollIntoView({ behavior: "instant", block: "start" });
+    }
+
+    const renderScrollPage = async (pageNum: number) => {
+      const canvas = scrollCanvasesRef.current.get(pageNum);
+      if (!canvas) return;
+      if (
+        scrollRenderedRef.current.has(pageNum) ||
+        scrollRenderingRef.current.has(pageNum)
+      ) {
+        return;
+      }
+      scrollRenderingRef.current.add(pageNum);
+      try {
+        const targetCssW = Math.min(window.innerWidth, 860);
+        const ok = await drawPageToTargetCanvas(pageNum, canvas, targetCssW);
+        if (ok) scrollRenderedRef.current.add(pageNum);
+      } finally {
+        scrollRenderingRef.current.delete(pageNum);
+      }
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let topVisiblePage: number | null = null;
+        for (const entry of entries) {
+          const p = Number(
+            (entry.target as HTMLElement).dataset.scrollPage || 0
+          );
+          if (!p) continue;
+          if (entry.isIntersecting) {
+            renderScrollPage(p);
+            if (p + 1 <= numPages) renderScrollPage(p + 1);
+            if (entry.intersectionRatio >= 0.35) {
+              if (topVisiblePage === null || p < topVisiblePage) {
+                topVisiblePage = p;
+              }
+            }
+          }
+        }
+        if (topVisiblePage !== null) {
+          setCurrentPage(topVisiblePage);
+        }
+      },
+      {
+        root: container,
+        rootMargin: "300px 0px 400px 0px",
+        threshold: [0.05, 0.35, 0.6],
+      }
+    );
+
+    const pageNodes = container.querySelectorAll("[data-scroll-page]");
+    pageNodes.forEach((node) => observer.observe(node));
+
+    return () => {
+      observer.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, error, numPages, zoomMode, readerMode, drawPageToTargetCanvas]);
+
+  // Salvar progresso, renderizar janela e detectar conclusão da HQ (auto-próximo!)
   useEffect(() => {
     if (!numPages || loading) return;
 
-    if (!zoomMode) {
+    if (!zoomMode && readerMode === "book") {
       renderWindowAround(currentPage);
     }
 
-    saveReadingProgress({
-      id: source.id,
-      title: source.title,
-      source: source.type,
-      format: source.format,
-      fileSize: source.type === "drive" ? source.fileSize : undefined,
-      currentPage,
-      totalPages: numPages,
-      lastReadAt: Date.now(),
-      hasThumbnail: source.type === "drive" ? source.hasThumbnail : false,
-      folderId: source.type === "drive" ? source.folderId : undefined,
-    });
-  }, [currentPage, numPages, loading, zoomMode, renderWindowAround, source]);
+    const isAtEnd = currentPage >= numPages;
 
-  // Renderizar página em alta definição no Modo Zoom (PDF ou CBR/CBZ)
+    if (isAtEnd && !completedTriggeredRef.current && numPages >= 2) {
+      completedTriggeredRef.current = true;
+      markComicCompletedAndQueueNext(source.id, source.title, nextComic);
+      return;
+    }
+
+    if (!isAtEnd) {
+      saveReadingProgress({
+        id: source.id,
+        title: source.title,
+        source: source.type,
+        format: source.format,
+        fileSize: source.type === "drive" ? source.fileSize : undefined,
+        currentPage,
+        totalPages: numPages,
+        lastReadAt: Date.now(),
+        hasThumbnail: source.type === "drive" ? source.hasThumbnail : false,
+        folderId: source.type === "drive" ? source.folderId : undefined,
+        folderName: source.type === "drive" ? source.folderName : undefined,
+        completed: false,
+      });
+    }
+  }, [
+    currentPage,
+    numPages,
+    loading,
+    zoomMode,
+    readerMode,
+    renderWindowAround,
+    source,
+    nextComic,
+  ]);
+
+  // Renderizar página em alta definição no Modo Zoom
   useEffect(() => {
     if (!zoomMode || !zoomCanvasRef.current) return;
     let cancelled = false;
@@ -589,31 +760,57 @@ export function ComicBookReader({
   }, [zoomMode, currentPage, zoomScale, source.format]);
 
   const goNext = useCallback(() => {
-    if (zoomMode) {
-      setCurrentPage((p) => Math.min(numPages, p + 1));
+    if (zoomMode || readerMode === "scroll") {
+      const next = Math.min(numPages, currentPage + 1);
+      setCurrentPage(next);
+      if (readerMode === "scroll" && !zoomMode && scrollContainerRef.current) {
+        const el = scrollContainerRef.current.querySelector(
+          `[data-scroll-page="${next}"]`
+        );
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     } else {
       flipBookRef.current?.flipNext("bottom");
     }
-  }, [zoomMode, numPages]);
+  }, [zoomMode, readerMode, numPages, currentPage]);
 
   const goPrev = useCallback(() => {
-    if (zoomMode) {
-      setCurrentPage((p) => Math.max(1, p - 1));
+    if (zoomMode || readerMode === "scroll") {
+      const prev = Math.max(1, currentPage - 1);
+      setCurrentPage(prev);
+      if (readerMode === "scroll" && !zoomMode && scrollContainerRef.current) {
+        const el = scrollContainerRef.current.querySelector(
+          `[data-scroll-page="${prev}"]`
+        );
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     } else {
       flipBookRef.current?.flipPrev("bottom");
     }
-  }, [zoomMode]);
+  }, [zoomMode, readerMode, currentPage]);
 
   const jumpToPage = useCallback(
     (targetPage: number) => {
       const clamped = Math.max(1, Math.min(numPages, targetPage));
       setCurrentPage(clamped);
-      if (!zoomMode && flipBookRef.current) {
+      if (!zoomMode && readerMode === "book" && flipBookRef.current) {
         flipBookRef.current.turnToPage(clamped - 1);
+      } else if (!zoomMode && readerMode === "scroll" && scrollContainerRef.current) {
+        const el = scrollContainerRef.current.querySelector(
+          `[data-scroll-page="${clamped}"]`
+        );
+        el?.scrollIntoView({ behavior: "instant", block: "start" });
       }
     },
-    [numPages, zoomMode]
+    [numPages, zoomMode, readerMode]
   );
+
+  const toggleReaderMode = () => {
+    const next: ReaderMode = readerMode === "book" ? "scroll" : "book";
+    setReaderMode(next);
+    setZoomMode(false);
+    saveReaderMode(next);
+  };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -649,6 +846,8 @@ export function ComicBookReader({
     }
   };
 
+  const isFinished = !loading && !error && numPages > 0 && currentPage >= numPages;
+
   return (
     <div
       ref={readerRootRef}
@@ -656,7 +855,7 @@ export function ComicBookReader({
     >
       {/* Barra superior (HUD) */}
       <header
-        className={`fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 px-3 py-3 bg-gradient-to-b from-black/90 via-black/70 to-transparent transition-all duration-200 ${
+        className={`fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 px-3 py-3 bg-gradient-to-b from-black/95 via-black/75 to-transparent transition-all duration-200 ${
           showHud
             ? "opacity-100 translate-y-0"
             : "opacity-0 -translate-y-full pointer-events-none"
@@ -675,36 +874,60 @@ export function ComicBookReader({
               {source.title}
             </h1>
             {numPages > 0 && (
-              <p className="text-[11px] text-zinc-400">
-                Página {currentPage} de {numPages} •{" "}
-                {source.format.toUpperCase()}
-                {isDoublePage && !zoomMode ? " • Livro aberto" : ""}
+              <p className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                <span>
+                  Página {currentPage} de {numPages} •{" "}
+                  {source.format.toUpperCase()}
+                </span>
+                {isOfflinePlayback && (
+                  <span className="inline-flex items-center gap-0.5 text-emerald-400 font-medium">
+                    <WifiOff className="w-3 h-3" />
+                    Offline
+                  </span>
+                )}
               </p>
             )}
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Alternar Livro 3D / Scroll contínuo */}
+          <button
+            onClick={toggleReaderMode}
+            className="flex items-center gap-1.5 px-2.5 h-9 rounded-full text-xs font-medium bg-zinc-900/90 border border-zinc-700/70 text-zinc-200 active:scale-95 transition"
+            title={
+              readerMode === "book"
+                ? "Mudar para Leitura Contínua (Scroll)"
+                : "Mudar para Modo Livro 3D"
+            }
+          >
+            {readerMode === "book" ? (
+              <>
+                <ScrollText className="w-4 h-4 text-red-400" />
+                <span className="hidden sm:inline">Contínuo</span>
+              </>
+            ) : (
+              <>
+                <BookOpen className="w-4 h-4 text-red-400" />
+                <span className="hidden sm:inline">Livro 3D</span>
+              </>
+            )}
+          </button>
+
+          {/* Modo Zoom */}
           <button
             onClick={() => setZoomMode((z) => !z)}
-            className={`flex items-center gap-1.5 px-3 h-9 rounded-full text-xs font-medium border transition active:scale-95 ${
+            className={`flex items-center gap-1.5 px-2.5 h-9 rounded-full text-xs font-medium border transition active:scale-95 ${
               zoomMode
                 ? "bg-red-600 border-red-500 text-white"
                 : "bg-zinc-900/90 border-zinc-700/70 text-zinc-200"
             }`}
-            title={zoomMode ? "Voltar ao modo livro" : "Dar zoom nos balões"}
+            title={zoomMode ? "Sair do zoom" : "Dar zoom nos balões"}
           >
-            {zoomMode ? (
-              <>
-                <BookOpen className="w-4 h-4" />
-                <span className="hidden sm:inline">Modo Livro</span>
-              </>
-            ) : (
-              <>
-                <ZoomIn className="w-4 h-4" />
-                <span className="hidden sm:inline">Zoom</span>
-              </>
-            )}
+            <ZoomIn className="w-4 h-4" />
+            <span className="hidden sm:inline">
+              {zoomMode ? "Sair Zoom" : "Zoom"}
+            </span>
           </button>
 
           <button
@@ -753,13 +976,27 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* Modo Livro 3D (PageFlip) */}
-        {!loading && !error && !zoomMode && (
+        {/* MODO 1: Livro 3D (PageFlip) */}
+        {!loading && !error && !zoomMode && readerMode === "book" && (
           <div
             className="relative w-full h-full flex items-center justify-center"
             onDoubleClick={() => setShowHud((h) => !h)}
           >
             <div ref={bookContainerRef} className="hq-book-stage" />
+
+            {/* Zonas laterais sutis de toque rápido (ler com 1 mão) */}
+            <button
+              onClick={goPrev}
+              disabled={currentPage <= 1}
+              aria-label="Toque para página anterior"
+              className="fixed left-0 top-20 bottom-24 w-10 sm:w-14 z-20 opacity-0 active:opacity-15 bg-white transition disabled:pointer-events-none"
+            />
+            <button
+              onClick={goNext}
+              disabled={currentPage >= numPages}
+              aria-label="Toque para próxima página"
+              className="fixed right-0 top-20 bottom-24 w-10 sm:w-14 z-20 opacity-0 active:opacity-15 bg-white transition disabled:pointer-events-none"
+            />
 
             {!showHud && (
               <button
@@ -772,7 +1009,44 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* Modo Zoom (para ler balões pequenos no celular) */}
+        {/* MODO 2: Leitura Contínua (Scroll vertical) */}
+        {!loading && !error && !zoomMode && readerMode === "scroll" && (
+          <div
+            ref={scrollContainerRef}
+            onClick={() => setShowHud((h) => !h)}
+            className="w-full h-full overflow-y-auto bg-black pt-14 pb-32"
+          >
+            <div className="max-w-3xl mx-auto flex flex-col items-center gap-2 px-1 sm:px-4">
+              {Array.from({ length: numPages }, (_, idx) => {
+                const pageNum = idx + 1;
+                return (
+                  <div
+                    key={pageNum}
+                    data-scroll-page={pageNum}
+                    style={{ aspectRatio: `${pageRatio}` }}
+                    className="relative w-full bg-zinc-950 flex items-center justify-center overflow-hidden rounded-sm"
+                  >
+                    <span className="absolute text-2xl font-bold text-white/10">
+                      {pageNum}
+                    </span>
+                    <canvas
+                      ref={(el) => {
+                        if (el) {
+                          scrollCanvasesRef.current.set(pageNum, el);
+                        } else {
+                          scrollCanvasesRef.current.delete(pageNum);
+                        }
+                      }}
+                      className="relative z-10 w-full h-full object-contain block"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* MODO 3: Zoom nos balões */}
         {!loading && !error && zoomMode && (
           <div className="w-full h-full overflow-auto touch-pan-x touch-pan-y bg-black flex items-start justify-start p-2 pt-16 pb-24">
             <canvas
@@ -799,6 +1073,68 @@ export function ComicBookReader({
               >
                 <ZoomOut className="w-5 h-5" />
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Banner flutuante de Fim da Edição + Próxima da sequência */}
+        {isFinished && !dismissedEndBanner && (
+          <div className="fixed bottom-24 left-3 right-3 z-40 max-w-md mx-auto">
+            <div className="rounded-2xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-400">
+                  <CheckCircle2 className="w-5 h-5 shrink-0" />
+                  <span className="text-xs font-bold uppercase tracking-wider">
+                    Edição concluída
+                  </span>
+                </div>
+                <button
+                  onClick={() => setDismissedEndBanner(true)}
+                  className="text-zinc-500 hover:text-zinc-200"
+                  aria-label="Fechar aviso"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {nextComic && onOpenNext ? (
+                <>
+                  <p className="text-sm text-zinc-200 leading-snug">
+                    Próxima da sequência adicionada em{" "}
+                    <strong className="text-white">Continuar lendo</strong>:
+                    <span className="block font-semibold text-red-400 mt-0.5 truncate">
+                      {nextComic.title}
+                    </span>
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => onOpenNext(nextComic)}
+                      className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-semibold active:scale-95 transition"
+                    >
+                      <span>Ler próxima edição</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={onClose}
+                      className="px-3 h-10 rounded-xl bg-zinc-800 text-zinc-200 text-xs font-medium"
+                    >
+                      Estante
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs text-zinc-300">
+                    Você terminou esta HQ! Ela foi marcada como lida.
+                  </p>
+                  <button
+                    onClick={onClose}
+                    className="px-4 h-9 rounded-xl bg-red-600 text-white text-xs font-semibold shrink-0"
+                  >
+                    Voltar à estante
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -834,12 +1170,16 @@ export function ComicBookReader({
                 aria-label="Ir para página"
               />
               <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span>Arraste os cantos para virar</span>
+                <span>
+                  {readerMode === "book"
+                    ? "Arraste o canto ou toque nas bordas"
+                    : "Role para baixo • Toque para ocultar"}
+                </span>
                 <button
                   onClick={() => setShowHud(false)}
                   className="text-zinc-300 underline underline-offset-2"
                 >
-                  Ocultar barra
+                  Ocultar
                 </button>
               </div>
             </div>
