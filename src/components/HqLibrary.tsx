@@ -22,6 +22,7 @@ import {
   Search,
   Settings,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   WifiOff,
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import {
   cleanComicTitle,
+  ComicRating,
   DEFAULT_FOLDER_ID,
   DEFAULT_SAGAS_SHEET_ID,
   detectComicFormat,
@@ -42,6 +44,7 @@ import {
   ReadingProgress,
 } from "@/lib/drive";
 import {
+  getComicRatings,
   getFavorites,
   getReadComicIds,
   getReadingProgressList,
@@ -49,6 +52,7 @@ import {
   getSavedRootFolderId,
   getSavedSagasSheetId,
   markComicAsRead,
+  removeComicRating,
   removeReadingProgress,
   saveApiKey,
   saveRootFolderId,
@@ -113,6 +117,7 @@ export function HqLibrary() {
   const [progressList, setProgressList] = useState<ReadingProgress[]>([]);
   const [readIds, setReadIds] = useState<string[]>([]);
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const [ratings, setRatings] = useState<ComicRating[]>([]);
   const [offlineComics, setOfflineComics] = useState<OfflineComicMeta[]>([]);
   const [downloadingMap, setDownloadingMap] = useState<Record<string, number>>(
     {}
@@ -143,6 +148,7 @@ export function HqLibrary() {
     setProgressList(getReadingProgressList());
     setReadIds(getReadComicIds());
     setFavorites(getFavorites());
+    setRatings(getComicRatings());
     setOfflineComics(await listOfflineComics());
   }, []);
 
@@ -272,6 +278,11 @@ export function HqLibrary() {
     () => new Set(favorites.map((f) => f.id)),
     [favorites]
   );
+  const ratingsMap = useMemo(() => {
+    const map = new Map<string, ComicRating>();
+    for (const r of ratings) map.set(r.id, r);
+    return map;
+  }, [ratings]);
   const offlineIdSet = useMemo(
     () => new Set(offlineComics.map((o) => o.id)),
     [offlineComics]
@@ -911,6 +922,7 @@ export function HqLibrary() {
                 apiKey={apiKey || undefined}
                 readIdSet={readIdSet}
                 favoriteIdSet={favoriteIdSet}
+                ratingsMap={ratingsMap}
                 onToggleFavoriteFolder={(id, name) =>
                   setFavorites(toggleFavorite({ id, name, type: "folder" }))
                 }
@@ -1239,6 +1251,12 @@ export function HqLibrary() {
                                     Lido
                                   </span>
                                 )}
+                                {ratingsMap.get(file.id) && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-500/95 text-[10px] font-extrabold text-zinc-950 shadow w-fit">
+                                    <Star className="w-2.5 h-2.5 fill-zinc-950" />
+                                    {ratingsMap.get(file.id)!.score}
+                                  </span>
+                                )}
                               </div>
 
                               {/* Ações rápidas (Favorito + Offline) */}
@@ -1369,6 +1387,8 @@ export function HqLibrary() {
           <SagasView
             sheetId={sagasSheetId}
             apiKey={apiKey || undefined}
+            ratingsMap={ratingsMap}
+            onRatingUpdated={() => setRatings(getComicRatings())}
             onSearchInDrive={handleSearchFromSagas}
             onOpenSagaIssue={handleOpenSagaIssue}
           />
@@ -1485,6 +1505,88 @@ export function HqLibrary() {
                       </button>
                     </div>
                   ))}
+                </div>
+              )}
+            </section>
+
+            {/* Minhas Avaliações (0 a 10) */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                  <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                  Minhas Avaliações ({ratings.length})
+                </h2>
+              </div>
+
+              {ratings.length === 0 ? (
+                <div className="rounded-xl bg-zinc-900/60 border border-zinc-800/80 p-5 text-xs text-zinc-400">
+                  Ao terminar uma HQ no leitor (ou tocando em &ldquo;Nota&rdquo;
+                  no topo do leitor / na aba Sagas), suas notas de 0 a 10
+                  aparecem organizadas aqui.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {[...ratings]
+                    .sort((a, b) => b.score - a.score || b.ratedAt - a.ratedAt)
+                    .map((rating) => (
+                      <div
+                        key={rating.id}
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-900 border border-zinc-800"
+                      >
+                        <button
+                          onClick={async () => {
+                            const nextComic = await resolveNextComicAsync(
+                              rating.id,
+                              rating.folderId
+                            );
+                            const saved = progressMap.get(rating.id);
+                            setActiveComic({
+                              source: {
+                                type: "drive",
+                                id: rating.id,
+                                title: rating.title,
+                                format: rating.format || "pdf",
+                                apiKey: apiKey || undefined,
+                                hasThumbnail: rating.hasThumbnail,
+                                folderId: rating.folderId,
+                              },
+                              initialPage: saved?.currentPage || 1,
+                              nextComic,
+                            });
+                          }}
+                          className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                        >
+                          <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-400 flex flex-col items-center justify-center shrink-0">
+                            <span className="text-sm font-extrabold leading-none">
+                              {rating.score}
+                            </span>
+                            <span className="text-[9px] text-amber-300/80">
+                              /10
+                            </span>
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">
+                              {rating.title}
+                            </p>
+                            {rating.note && (
+                              <p className="text-xs text-zinc-400 line-clamp-2 mt-0.5">
+                                {rating.note}
+                              </p>
+                            )}
+                          </div>
+                        </button>
+
+                        <button
+                          onClick={() =>
+                            setRatings(removeComicRating(rating.id))
+                          }
+                          className="w-9 h-9 rounded-lg bg-zinc-800 text-zinc-400 hover:text-red-400 flex items-center justify-center shrink-0"
+                          aria-label="Remover nota"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
                 </div>
               )}
             </section>

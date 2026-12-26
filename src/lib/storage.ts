@@ -1,4 +1,5 @@
 import {
+  ComicRating,
   DEFAULT_FOLDER_ID,
   DEFAULT_SAGAS_SHEET_ID,
   FavoriteItem,
@@ -13,7 +14,9 @@ const KEY_SAGAS_SHEET = "hqread_sagas_sheet_id";
 const KEY_PROGRESS = "hqread_reading_progress";
 const KEY_READ_IDS = "hqread_read_comic_ids";
 const KEY_FAVORITES = "hqread_favorites";
+const KEY_RATINGS = "hqread_comic_ratings";
 const KEY_SAGA_OVERRIDES = "hqread_saga_status_overrides";
+const KEY_SAGA_RATINGS = "hqread_saga_rating_overrides";
 const KEY_READER_MODE = "hqread_reader_mode";
 
 export type ReaderMode = "book" | "scroll";
@@ -273,4 +276,91 @@ export function saveSagaStatusOverride(
 export function clearSagaStatusOverrides(fileId: string): void {
   if (!isBrowser()) return;
   window.localStorage.removeItem(`${KEY_SAGA_OVERRIDES}:${fileId}`);
+}
+
+/* ==================== NOTAS (0-10) DAS HQs ==================== */
+
+export function getComicRatings(): ComicRating[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_RATINGS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ComicRating[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.sort((a, b) => b.ratedAt - a.ratedAt);
+  } catch {
+    return [];
+  }
+}
+
+export function getComicRatingById(id: string): ComicRating | undefined {
+  return getComicRatings().find((r) => r.id === id);
+}
+
+export function saveComicRating(entry: ComicRating): ComicRating[] {
+  if (!isBrowser()) return [];
+  const clampedScore = Math.max(0, Math.min(10, Math.round(entry.score)));
+  const cleanedNote = entry.note?.trim() || undefined;
+  const list = getComicRatings().filter((r) => r.id !== entry.id);
+  const updated: ComicRating[] = [
+    { ...entry, score: clampedScore, note: cleanedNote, ratedAt: Date.now() },
+    ...list,
+  ];
+  try {
+    window.localStorage.setItem(KEY_RATINGS, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function removeComicRating(id: string): ComicRating[] {
+  if (!isBrowser()) return [];
+  const updated = getComicRatings().filter((r) => r.id !== id);
+  try {
+    window.localStorage.setItem(KEY_RATINGS, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+/* ==================== NOTAS LOCAIS NAS SAGAS ==================== */
+
+export function getSagaRatingOverrides(
+  fileId: string
+): Record<string, number> {
+  if (!isBrowser()) return {};
+  try {
+    const raw = window.localStorage.getItem(`${KEY_SAGA_RATINGS}:${fileId}`);
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSagaRatingOverride(
+  fileId: string,
+  issueKey: string,
+  score: number
+): Record<string, number> {
+  if (!isBrowser()) return {};
+  const current = getSagaRatingOverrides(fileId);
+  const clamped = Math.max(0, Math.min(10, Math.round(score)));
+  const updated = { ...current, [issueKey]: clamped };
+  try {
+    window.localStorage.setItem(
+      `${KEY_SAGA_RATINGS}:${fileId}`,
+      JSON.stringify(updated)
+    );
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function clearSagaRatingOverrides(fileId: string): void {
+  if (!isBrowser()) return;
+  window.localStorage.removeItem(`${KEY_SAGA_RATINGS}:${fileId}`);
 }

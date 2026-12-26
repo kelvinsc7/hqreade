@@ -12,6 +12,7 @@ import {
   Maximize2,
   Minimize2,
   ScrollText,
+  Star,
   WifiOff,
   X,
   ZoomIn,
@@ -27,9 +28,11 @@ import {
 } from "@/lib/comicArchive";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
+  getComicRatingById,
   getSavedReaderMode,
   markComicCompletedAndQueueNext,
   ReaderMode,
+  saveComicRating,
   saveReaderMode,
   saveReadingProgress,
 } from "@/lib/storage";
@@ -94,6 +97,10 @@ export function ComicBookReader({
   const [pageRatio, setPageRatio] = useState(0.66);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [dismissedEndBanner, setDismissedEndBanner] = useState(false);
+  const [ratingModalOpen, setRatingModalOpen] = useState(false);
+  const [userScore, setUserScore] = useState<number | null>(null);
+  const [userNote, setUserNote] = useState("");
+  const [ratingSavedFeedback, setRatingSavedFeedback] = useState(false);
 
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const archivePagesRef = useRef<ExtractedComicPage[]>([]);
@@ -134,8 +141,14 @@ export function ComicBookReader({
     const abortController = new AbortController();
     completedTriggeredRef.current = false;
     setDismissedEndBanner(false);
+    setRatingModalOpen(false);
     setZoomMode(false);
     setIsOfflinePlayback(false);
+
+    const existingRating = getComicRatingById(source.id);
+    setUserScore(existingRating ? existingRating.score : null);
+    setUserNote(existingRating?.note || "");
+    setRatingSavedFeedback(false);
 
     async function loadComic() {
       setLoading(true);
@@ -846,6 +859,23 @@ export function ComicBookReader({
     }
   };
 
+  const handleRateComic = (score: number, noteOverride?: string) => {
+    const noteToSave = noteOverride !== undefined ? noteOverride : userNote;
+    setUserScore(score);
+    saveComicRating({
+      id: source.id,
+      title: source.title,
+      score,
+      note: noteToSave,
+      ratedAt: Date.now(),
+      format: source.format,
+      hasThumbnail: source.type === "drive" ? source.hasThumbnail : false,
+      folderId: source.type === "drive" ? source.folderId : undefined,
+    });
+    setRatingSavedFeedback(true);
+    setTimeout(() => setRatingSavedFeedback(false), 1800);
+  };
+
   const isFinished = !loading && !error && numPages > 0 && currentPage >= numPages;
 
   return (
@@ -891,6 +921,22 @@ export function ComicBookReader({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Botão dar nota (0-10) */}
+          <button
+            onClick={() => setRatingModalOpen((v) => !v)}
+            className={`flex items-center gap-1 px-2.5 h-9 rounded-full text-xs font-semibold border transition active:scale-95 ${
+              userScore !== null
+                ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                : "bg-zinc-900/90 border-zinc-700/70 text-zinc-200"
+            }`}
+            title="Dar nota para esta HQ (0 a 10)"
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${userScore !== null ? "fill-amber-400 text-amber-400" : ""}`}
+            />
+            <span>{userScore !== null ? `${userScore}/10` : "Nota"}</span>
+          </button>
+
           {/* Alternar Livro 3D / Scroll contínuo */}
           <button
             onClick={toggleReaderMode}
@@ -1077,7 +1123,74 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* Banner flutuante de Fim da Edição + Próxima da sequência */}
+        {/* Modal rápido de avaliação (acionado pelo botão Nota no topo) */}
+        {ratingModalOpen && !isFinished && (
+          <div className="fixed inset-x-3 top-16 z-40 max-w-md mx-auto">
+            <div className="rounded-2xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                  <Star className="w-4 h-4 fill-amber-400" />
+                  Avaliar HQ (0 a 10)
+                </span>
+                <button
+                  onClick={() => setRatingModalOpen(false)}
+                  className="text-zinc-500 hover:text-zinc-200"
+                  aria-label="Fechar avaliação"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-11 gap-1">
+                {Array.from({ length: 11 }, (_, n) => (
+                  <button
+                    key={n}
+                    onClick={() => handleRateComic(n)}
+                    className={`h-8 rounded-lg text-xs font-bold transition active:scale-90 ${
+                      userScore === n
+                        ? "bg-amber-500 text-zinc-950 shadow"
+                        : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={userNote}
+                  onChange={(e) => setUserNote(e.target.value)}
+                  onBlur={() => {
+                    if (userScore !== null) handleRateComic(userScore, userNote);
+                  }}
+                  placeholder="Observação opcional (ex: arte incrível, arco dos Illuminati)..."
+                  className="flex-1 h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+                />
+                {userScore !== null && (
+                  <button
+                    onClick={() => {
+                      handleRateComic(userScore, userNote);
+                      setRatingModalOpen(false);
+                    }}
+                    className="px-3 h-9 rounded-xl bg-amber-500 text-zinc-950 text-xs font-bold shrink-0"
+                  >
+                    Salvar
+                  </button>
+                )}
+              </div>
+
+              {ratingSavedFeedback && (
+                <p className="text-[11px] text-emerald-400 font-medium">
+                  Nota {userScore}/10 salva com sucesso!
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Banner flutuante de Fim da Edição + Nota (0-10) + Próxima da sequência */}
         {isFinished && !dismissedEndBanner && (
           <div className="fixed bottom-24 left-3 right-3 z-40 max-w-md mx-auto">
             <div className="rounded-2xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-4 space-y-3">
@@ -1095,6 +1208,48 @@ export function ComicBookReader({
                 >
                   <X className="w-4 h-4" />
                 </button>
+              </div>
+
+              {/* Bloco de Nota (0 a 10) */}
+              <div className="rounded-xl bg-black/40 border border-zinc-800 p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-zinc-300 flex items-center gap-1">
+                    <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                    Que nota você dá para esta HQ?
+                  </span>
+                  {userScore !== null && (
+                    <span className="text-xs font-bold text-amber-400">
+                      {userScore}/10 {ratingSavedFeedback ? "✓" : ""}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-11 gap-1">
+                  {Array.from({ length: 11 }, (_, n) => (
+                    <button
+                      key={n}
+                      onClick={() => handleRateComic(n)}
+                      className={`h-7 rounded-md text-[11px] font-bold transition active:scale-90 ${
+                        userScore === n
+                          ? "bg-amber-500 text-zinc-950 shadow"
+                          : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  value={userNote}
+                  onChange={(e) => setUserNote(e.target.value)}
+                  onBlur={() => {
+                    if (userScore !== null) handleRateComic(userScore, userNote);
+                  }}
+                  placeholder="Observação rápida (opcional)..."
+                  className="w-full h-8 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+                />
               </div>
 
               {nextComic && onOpenNext ? (

@@ -17,6 +17,7 @@ import {
   Search,
   Shield,
   Sparkles,
+  Star,
   User,
   Users,
   X,
@@ -31,7 +32,12 @@ import {
   ERAS,
   loadCatalog,
 } from "@/lib/catalog";
-import { cleanComicTitle, formatFileSize, NextComicRef } from "@/lib/drive";
+import {
+  cleanComicTitle,
+  ComicRating,
+  formatFileSize,
+  NextComicRef,
+} from "@/lib/drive";
 
 export type CatalogViewMode = "heroes" | "teams" | "timeline" | "events";
 
@@ -39,6 +45,7 @@ interface CatalogBrowserProps {
   apiKey?: string;
   readIdSet: Set<string>;
   favoriteIdSet: Set<string>;
+  ratingsMap: Map<string, ComicRating>;
   onToggleFavoriteFolder: (id: string, name: string) => void;
   onToggleFavoriteFile: (file: CatalogFile, series: CatalogSeries) => void;
   onToggleRead: (fileId: string, currentlyRead: boolean) => void;
@@ -64,6 +71,7 @@ export function CatalogBrowser({
   apiKey,
   readIdSet,
   favoriteIdSet,
+  ratingsMap,
   onToggleFavoriteFolder,
   onToggleFavoriteFile,
   onToggleRead,
@@ -333,6 +341,7 @@ export function CatalogBrowser({
             const title = cleanComicTitle(file.n);
             const isRead = readIdSet.has(file.id);
             const isFav = favoriteIdSet.has(file.id);
+            const rating = ratingsMap.get(file.id);
             const nextFile = selectedSeries.files[idx + 1];
             const nextRef: NextComicRef | null = nextFile
               ? {
@@ -385,6 +394,12 @@ export function CatalogBrowser({
                       <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600/95 text-[10px] font-bold text-white w-fit">
                         <Check className="w-3 h-3" />
                         Lido
+                      </span>
+                    )}
+                    {rating && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/95 text-[10px] font-extrabold text-zinc-950 w-fit shadow">
+                        <Star className="w-2.5 h-2.5 fill-zinc-950" />
+                        {rating.score}
                       </span>
                     )}
                   </div>

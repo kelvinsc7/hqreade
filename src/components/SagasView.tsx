@@ -23,16 +23,22 @@ import {
   MatchedCatalogIssue,
   matchSagaIssueToCatalog,
 } from "@/lib/catalog";
-import type { NextComicRef } from "@/lib/drive";
+import type { ComicRating, NextComicRef } from "@/lib/drive";
 import {
+  clearSagaRatingOverrides,
   clearSagaStatusOverrides,
+  getSagaRatingOverrides,
   getSagaStatusOverrides,
+  saveComicRating,
+  saveSagaRatingOverride,
   saveSagaStatusOverride,
 } from "@/lib/storage";
 
 interface SagasViewProps {
   sheetId: string;
   apiKey?: string;
+  ratingsMap: Map<string, ComicRating>;
+  onRatingUpdated: () => void;
   onSearchInDrive: (query: string) => void;
   onOpenSagaIssue: (
     matched: MatchedCatalogIssue,
@@ -56,6 +62,8 @@ function extractSearchKeyword(seriesName: string): string {
 export function SagasView({
   sheetId,
   apiKey,
+  ratingsMap,
+  onRatingUpdated,
   onSearchInDrive,
   onOpenSagaIssue,
 }: SagasViewProps) {
@@ -64,6 +72,10 @@ export function SagasView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<string, SagaStatus>>({});
+  const [ratingOverrides, setRatingOverrides] = useState<Record<string, number>>(
+    {}
+  );
+  const [editingRatingKey, setEditingRatingKey] = useState<string | null>(null);
 
   const [selectedAct, setSelectedAct] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "READ">(
@@ -92,6 +104,7 @@ export function SagasView({
       setData(json as SagasResponse);
       setCatalog(cat);
       setOverrides(getSagaStatusOverrides(sheetId));
+      setRatingOverrides(getSagaRatingOverrides(sheetId));
     } catch {
       setError("Erro de conexão ao buscar a planilha de Sagas.");
       setData(null);
@@ -106,21 +119,42 @@ export function SagasView({
 
   const effectiveIssues = useMemo(() => {
     if (!data) return [];
-    return data.issues.map((issue) => ({
-      ...issue,
-      effectiveStatus: overrides[`main-${issue.order}`] || issue.status,
-      matched: matchSagaIssueToCatalog(issue.series, issue.issue, catalog),
-    }));
-  }, [data, overrides, catalog]);
+    return data.issues.map((issue) => {
+      const matched = matchSagaIssueToCatalog(issue.series, issue.issue, catalog);
+      const localKey = `main-${issue.order}`;
+      const matchedRating = matched ? ratingsMap.get(matched.file.id)?.score : undefined;
+      const effectiveRating =
+        ratingOverrides[localKey] !== undefined
+          ? ratingOverrides[localKey]
+          : matchedRating !== undefined
+            ? matchedRating
+            : issue.rating;
+      return {
+        ...issue,
+        effectiveStatus: overrides[localKey] || issue.status,
+        effectiveRating,
+        matched,
+      };
+    });
+  }, [data, overrides, ratingOverrides, catalog, ratingsMap]);
 
   const effectiveExtras = useMemo(() => {
     if (!data) return [];
-    return data.extras.map((extra) => ({
-      ...extra,
-      effectiveStatus: overrides[extra.id] || extra.status,
-      matched: matchSagaIssueToCatalog(extra.series, extra.issue, catalog),
-    }));
-  }, [data, overrides, catalog]);
+    return data.extras.map((extra) => {
+      const matched = matchSagaIssueToCatalog(extra.series, extra.issue, catalog);
+      const matchedRating = matched ? ratingsMap.get(matched.file.id)?.score : undefined;
+      const effectiveRating =
+        ratingOverrides[extra.id] !== undefined
+          ? ratingOverrides[extra.id]
+          : matchedRating;
+      return {
+        ...extra,
+        effectiveStatus: overrides[extra.id] || extra.status,
+        effectiveRating,
+        matched,
+      };
+    });
+  }, [data, overrides, ratingOverrides, catalog, ratingsMap]);
 
   const stats = useMemo(() => {
     const mainOnly = effectiveIssues.filter((i) => i.type === "Principal");
@@ -169,6 +203,29 @@ export function SagasView({
     const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
     const updated = saveSagaStatusOverride(sheetId, key, next);
     setOverrides(updated);
+  };
+
+  const handleSetSagaRating = (
+    key: string,
+    score: number,
+    displayTitle: string,
+    matched: MatchedCatalogIssue | null
+  ) => {
+    const updated = saveSagaRatingOverride(sheetId, key, score);
+    setRatingOverrides(updated);
+    if (matched) {
+      saveComicRating({
+        id: matched.file.id,
+        title: displayTitle,
+        score,
+        ratedAt: Date.now(),
+        format: matched.file.f,
+        hasThumbnail: Boolean(matched.file.t),
+        folderId: matched.series.id,
+      });
+      onRatingUpdated();
+    }
+    setEditingRatingKey(null);
   };
 
   // Encontrar próxima edição da saga que existe no Drive para auto-avançar no leitor!
@@ -370,11 +427,14 @@ export function SagasView({
           <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
             Atos da Saga
           </h3>
-          {Object.keys(overrides).length > 0 && (
+          {(Object.keys(overrides).length > 0 ||
+            Object.keys(ratingOverrides).length > 0) && (
             <button
               onClick={() => {
                 clearSagaStatusOverrides(sheetId);
+                clearSagaRatingOverrides(sheetId);
                 setOverrides({});
+                setRatingOverrides({});
               }}
               className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white"
             >
@@ -496,13 +556,52 @@ export function SagasView({
                       Opcional
                     </span>
                   )}
-                  {item.rating !== undefined && (
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-400 font-medium">
-                      <Star className="w-3 h-3 fill-amber-400" />
-                      {item.rating}
-                    </span>
-                  )}
+                  <button
+                    onClick={() =>
+                      setEditingRatingKey((k) =>
+                        k === `main-${item.order}` ? null : `main-${item.order}`
+                      )
+                    }
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[11px] font-semibold transition ${
+                      item.effectiveRating !== undefined
+                        ? "bg-amber-500/15 text-amber-400 border border-amber-500/30"
+                        : "bg-zinc-800/80 text-zinc-400 hover:text-amber-300"
+                    }`}
+                    title="Avaliar edição (0 a 10)"
+                  >
+                    <Star
+                      className={`w-3 h-3 ${item.effectiveRating !== undefined ? "fill-amber-400" : ""}`}
+                    />
+                    {item.effectiveRating !== undefined
+                      ? `${item.effectiveRating}/10`
+                      : "Nota"}
+                  </button>
                 </div>
+
+                {editingRatingKey === `main-${item.order}` && (
+                  <div className="pt-1.5 pb-1 grid grid-cols-11 gap-1 max-w-sm">
+                    {Array.from({ length: 11 }, (_, n) => (
+                      <button
+                        key={n}
+                        onClick={() =>
+                          handleSetSagaRating(
+                            `main-${item.order}`,
+                            n,
+                            `${item.series} ${item.issue}`,
+                            item.matched
+                          )
+                        }
+                        className={`h-7 rounded-md text-[11px] font-bold transition active:scale-90 ${
+                          item.effectiveRating === n
+                            ? "bg-amber-500 text-zinc-950"
+                            : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <p className="text-[11px] text-zinc-500">{item.act}</p>
 

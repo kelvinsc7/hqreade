@@ -68,6 +68,17 @@ export interface FavoriteItem {
   addedAt: number;
 }
 
+export interface ComicRating {
+  id: string;
+  title: string;
+  score: number; // 0 a 10
+  note?: string;
+  ratedAt: number;
+  format?: ComicFormat;
+  hasThumbnail?: boolean;
+  folderId?: string;
+}
+
 export function detectComicFormat(
   filename: string,
   mimeType?: string
