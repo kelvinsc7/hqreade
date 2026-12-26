@@ -156,12 +156,12 @@ export function ComicBookReader({
             docParams = {
               url: pdfUrl,
               httpHeaders: headers,
-              length: pdfLength,
+              ...(pdfLength ? { length: pdfLength } : {}),
               rangeChunkSize: 65536 * 4,
               disableAutoFetch: true,
               disableStream: Boolean(pdfLength),
               disableRange: false,
-            };
+            } as Parameters<typeof pdfjsLib.getDocument>[0];
           } else {
             docParams = {
               url: source.fileUrl,
