@@ -9,13 +9,17 @@ import {
   ChevronLeft,
   ChevronRight,
   Focus,
+  Languages,
   LayoutGrid,
+  ListOrdered,
   Loader2,
   Maximize2,
   MessageSquareText,
   Minimize2,
   ScrollText,
+  Sparkles,
   Star,
+  Type,
   WifiOff,
   X,
   ZoomIn,
@@ -69,6 +73,7 @@ interface ComicBookReaderProps {
   source: ComicSource;
   initialPage?: number;
   nextComic?: NextComicRef | null;
+  geminiApiKey?: string;
   onOpenNext?: (next: NextComicRef) => void;
   onClose: () => void;
 }
@@ -87,6 +92,7 @@ export function ComicBookReader({
   source,
   initialPage = 1,
   nextComic = null,
+  geminiApiKey,
   onOpenNext,
   onClose,
 }: ComicBookReaderProps) {
@@ -118,6 +124,10 @@ export function ComicBookReader({
   const [bubbles, setBubbles] = useState<BubbleBox[]>([]);
   const [bubbleIndex, setBubbleIndex] = useState(0);
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
+  const [bubbleListOpen, setBubbleListOpen] = useState(false);
+  const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const [crispTextMode, setCrispTextMode] = useState(true);
+  const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
     null
@@ -131,7 +141,7 @@ export function ComicBookReader({
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectionCacheRef = useRef<
-    Map<number, { bubbles: BubbleBox[]; panels: PanelBox[] }>
+    Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
   const pendingLastStepRef = useRef(false);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
@@ -719,6 +729,7 @@ export function ComicBookReader({
     let cancelled = false;
     setPanelRendering(true);
     setBubbleFocus(null);
+    setBubbleListOpen(false);
 
     async function renderAndDetect() {
       const canvas = panelCanvasRef.current;
@@ -735,13 +746,90 @@ export function ComicBookReader({
       );
       if (cancelled || !ok) return;
 
-      let cached = detectionCacheRef.current.get(currentPage);
+      const cacheKey = `${currentPage}:${readerMode}:${translateToPt ? "pt" : "orig"}`;
+      let cached = detectionCacheRef.current.get(cacheKey);
+
       if (!cached) {
-        cached = detectSpeechBubblesFromCanvas(canvas, {
+        // Sempre detectar os quadros localmente (instantâneo ~10ms)
+        const localRes = detectSpeechBubblesFromCanvas(canvas, {
           isCoverPage: currentPage === 1,
         });
-        detectionCacheRef.current.set(currentPage, cached);
+
+        // No Modo Balões (exceto capa), usar Gemini Vision IA para 100% precisão + ordem + texto nítido!
+        if (readerMode === "bubble" && currentPage > 1) {
+          setPanelRendering(false);
+          setAiAnalyzing(true);
+          try {
+            // Gerar JPEG leve (~900px) para envio rápido à IA
+            const aiScale = Math.min(1, 900 / Math.max(canvas.width, 1));
+            const aiCanvas = document.createElement("canvas");
+            aiCanvas.width = Math.max(64, Math.floor(canvas.width * aiScale));
+            aiCanvas.height = Math.max(64, Math.floor(canvas.height * aiScale));
+            const aiCtx = aiCanvas.getContext("2d");
+            aiCtx?.drawImage(canvas, 0, 0, aiCanvas.width, aiCanvas.height);
+
+            const dataUrl = aiCanvas.toDataURL("image/jpeg", 0.8);
+            const imageBase64 = dataUrl.split(",")[1] || "";
+
+            const headers: Record<string, string> = {
+              "Content-Type": "application/json",
+            };
+            if (geminiApiKey) {
+              headers["x-gemini-api-key"] = geminiApiKey;
+            }
+
+            const aiRes = await fetch("/api/ai/bubbles", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                imageBase64,
+                mimeType: "image/jpeg",
+                translateToPt,
+              }),
+            });
+
+            if (aiRes.ok) {
+              const json = (await aiRes.json()) as {
+                bubbles?: {
+                  x: number;
+                  y: number;
+                  w: number;
+                  h: number;
+                  text: string;
+                  kind?: "speech" | "thought" | "narration" | "shout";
+                  index: number;
+                }[];
+              };
+              if (Array.isArray(json.bubbles)) {
+                cached = {
+                  panels: localRes.panels,
+                  bubbles: json.bubbles.map((b, idx) => ({
+                    ...b,
+                    index: idx,
+                    panelIndex: 0,
+                    source: "ai" as const,
+                  })),
+                };
+              }
+            }
+          } catch (err) {
+            console.warn("Fallback para detector local de balões:", err);
+          } finally {
+            if (!cancelled) setAiAnalyzing(false);
+          }
+        }
+
+        if (!cached) {
+          cached = {
+            panels: localRes.panels,
+            bubbles: localRes.bubbles.map((b) => ({ ...b, source: "local" as const })),
+          };
+        }
+
+        detectionCacheRef.current.set(cacheKey, cached);
       }
+
+      if (cancelled) return;
 
       setPanels(cached.panels);
       setBubbles(cached.bubbles);
@@ -768,6 +856,9 @@ export function ComicBookReader({
     numPages,
     zoomMode,
     isGuidedMode,
+    readerMode,
+    translateToPt,
+    geminiApiKey,
     currentPage,
     viewport.width,
     drawPageToTargetCanvas,
@@ -1106,13 +1197,19 @@ export function ComicBookReader({
       ? bubbles[Math.min(bubbleIndex, bubbles.length - 1)]
       : null;
 
-  // Recortar o balão ativo em alta definição para o Pop-Out flutuante (Modo Balões)
+  // Recortar o balão ativo em alta definição para o Pop-Out flutuante (quando exibindo imagem original)
+  const showCrispAiBubble = Boolean(
+    readerMode === "bubble" && activeBubble?.text && crispTextMode
+  );
+
   useEffect(() => {
     if (
       readerMode !== "bubble" ||
       zoomMode ||
       bubbleFullPageView ||
       panelRendering ||
+      aiAnalyzing ||
+      showCrispAiBubble ||
       !activeBubble ||
       !panelCanvasRef.current ||
       !popoutCanvasRef.current
@@ -1145,7 +1242,6 @@ export function ComicBookReader({
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
 
-    // Aplicar a máscara exata da silhueta do balão (remove 100% da arte atrás nos cantos!)
     if (activeBubble.mask) {
       const { width: mw, height: mh, alpha } = activeBubble.mask;
       const maskCanvas = document.createElement("canvas");
@@ -1165,7 +1261,16 @@ export function ComicBookReader({
         ctx.globalCompositeOperation = "source-over";
       }
     }
-  }, [readerMode, zoomMode, bubbleFullPageView, panelRendering, activeBubble, currentPage]);
+  }, [
+    readerMode,
+    zoomMode,
+    bubbleFullPageView,
+    panelRendering,
+    aiAnalyzing,
+    showCrispAiBubble,
+    activeBubble,
+    currentPage,
+  ]);
 
   // Posição e tamanho do Pop-Out do balão (Modo Balões: página no fundo fica 100% normal!)
   const popoutGeometry = (() => {
@@ -1543,9 +1648,34 @@ export function ComicBookReader({
                 !bubbleFullPageView &&
                 !bubbleFocus &&
                 !panelRendering &&
-                popoutGeometry && (
+                !aiAnalyzing &&
+                activeBubble &&
+                popoutGeometry &&
+                (showCrispAiBubble ? (
                   <div
-                    key={`${currentPage}-${bubbleIndex}`}
+                    key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
+                    style={{
+                      left: `${Math.max(8, Math.min(panelStageSize.w - Math.min(panelStageSize.w * 0.88, Math.max(210, popoutGeometry.width)) - 8, popoutGeometry.left))}px`,
+                      top: `${popoutGeometry.top}px`,
+                      width: `${Math.min(panelStageSize.w * 0.88, Math.max(210, popoutGeometry.width))}px`,
+                    }}
+                    className={`hq-bubble-popout pointer-events-none absolute z-20 px-4 py-3 text-center leading-snug tracking-tight ${
+                      activeBubble.kind === "narration"
+                        ? "rounded-md bg-amber-100 text-zinc-950 border-2 border-zinc-950 font-semibold"
+                        : activeBubble.kind === "thought"
+                          ? "rounded-3xl bg-white text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
+                          : activeBubble.kind === "shout"
+                            ? "rounded-2xl bg-white text-zinc-950 border-[3px] border-red-600 font-black uppercase"
+                            : "rounded-[24px] bg-white text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
+                    }`}
+                  >
+                    <span className="block text-[13px] sm:text-sm break-words">
+                      {activeBubble.text}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    key={`img-${currentPage}-${bubbleIndex}`}
                     style={{
                       left: `${popoutGeometry.left}px`,
                       top: `${popoutGeometry.top}px`,
@@ -1556,10 +1686,10 @@ export function ComicBookReader({
                   >
                     <canvas
                       ref={popoutCanvasRef}
-                      className="w-full h-full block object-contain"
+                      className="w-full h-full block object-contain rounded-xl"
                     />
                   </div>
-                )}
+                ))}
 
               {/* Sobreposição interativa na visão "Página inteira" (Quadros ou Balões numerados) */}
               {bubbleFullPageView &&
@@ -1603,29 +1733,103 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Indicador flutuante + botão Página Inteira */}
-            <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2">
-              <span className="px-3 py-1 rounded-full bg-black/80 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-zinc-200">
-                {bubbleFocus
-                  ? "Zoom manual • toque para voltar"
-                  : readerMode === "panel"
-                    ? bubbleFullPageView
-                      ? `Toque em um quadro (1–${panels.length})`
-                      : `Quadro ${panelIndex + 1} de ${panels.length} • Pág. ${currentPage}`
-                    : bubbleFullPageView
-                      ? bubbles.length > 0
-                        ? `Toque em um balão (1–${bubbles.length})`
-                        : "Nenhum balão nesta página"
-                      : bubbles.length > 0
-                        ? `Balão ${bubbleIndex + 1} de ${bubbles.length} • Pág. ${currentPage}`
-                        : `Página inteira • Pág. ${currentPage}`}
+            {/* Indicador flutuante + controles de IA / Página Inteira / Lista de Ordem */}
+            <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-1.5 max-w-[96vw]">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/85 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-zinc-200">
+                {aiAnalyzing ? (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                    <span>IA lendo balões...</span>
+                  </>
+                ) : bubbleFocus ? (
+                  "Zoom manual • toque para voltar"
+                ) : readerMode === "panel" ? (
+                  bubbleFullPageView ? (
+                    `Toque em um quadro (1–${panels.length})`
+                  ) : (
+                    `Quadro ${panelIndex + 1} de ${panels.length} • Pág. ${currentPage}`
+                  )
+                ) : bubbleFullPageView ? (
+                  bubbles.length > 0 ? (
+                    `Toque em um balão (1–${bubbles.length})`
+                  ) : (
+                    "Nenhum balão nesta página"
+                  )
+                ) : bubbles.length > 0 ? (
+                  <>
+                    {activeBubble?.source === "ai" && (
+                      <Sparkles className="w-3 h-3 text-amber-400" />
+                    )}
+                    <span>
+                      Balão {bubbleIndex + 1} de {bubbles.length} • Pág.{" "}
+                      {currentPage}
+                    </span>
+                  </>
+                ) : (
+                  `Página inteira • Pág. ${currentPage}`
+                )}
               </span>
 
-              {(readerMode === "panel" || bubbles.length > 0) && (
+              {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCrispTextMode((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
+                    crispTextMode
+                      ? "bg-amber-500 border-amber-400 text-zinc-950"
+                      : "bg-black/80 border-white/15 text-zinc-200"
+                  }`}
+                  title="Alternar entre texto nítido reescrito pela IA e imagem original"
+                >
+                  <Type className="w-3.5 h-3.5" />
+                  <span>{crispTextMode ? "Texto IA" : "Original"}</span>
+                </button>
+              )}
+
+              {readerMode === "bubble" && currentPage > 1 && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTranslateToPt((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
+                    translateToPt
+                      ? "bg-emerald-600 border-emerald-500 text-white"
+                      : "bg-black/80 border-white/15 text-zinc-200"
+                  }`}
+                  title="Traduzir balões em inglês para Português (PT-BR)"
+                >
+                  <Languages className="w-3.5 h-3.5" />
+                  <span>PT</span>
+                </button>
+              )}
+
+              {readerMode === "bubble" && bubbles.length > 0 && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBubbleListOpen((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
+                    bubbleListOpen
+                      ? "bg-red-600 border-red-500 text-white"
+                      : "bg-black/80 border-white/15 text-zinc-200"
+                  }`}
+                  title="Ver lista e ordem dos balões"
+                >
+                  <ListOrdered className="w-3.5 h-3.5" />
+                  <span>Ordem</span>
+                </button>
+              )}
+
+              {(readerMode === "panel" || bubbles.length > 0) && !aiAnalyzing && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     setBubbleFocus(null);
+                    setBubbleListOpen(false);
                     setBubbleFullPageView((v) => !v);
                   }}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
@@ -1636,16 +1840,58 @@ export function ComicBookReader({
                   title="Ver página inteira com numeração"
                 >
                   <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>
-                    {bubbleFullPageView
-                      ? readerMode === "panel"
-                        ? "Voltar ao quadro"
-                        : "Voltar ao balão"
-                      : "Página inteira"}
+                  <span className="hidden sm:inline">
+                    {bubbleFullPageView ? "Voltar" : "Página inteira"}
                   </span>
                 </button>
               )}
             </div>
+
+            {/* Painel de Lista/Ordem dos Balões para pular direto para qualquer balão */}
+            {readerMode === "bubble" && bubbleListOpen && bubbles.length > 0 && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="fixed bottom-24 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[50dvh] overflow-y-auto"
+              >
+                <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
+                  <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                    <ListOrdered className="w-4 h-4 text-red-500" />
+                    Ordem dos Balões — Pág. {currentPage}
+                  </span>
+                  <button
+                    onClick={() => setBubbleListOpen(false)}
+                    className="text-zinc-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {bubbles.map((b, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => {
+                        setBubbleIndex(idx);
+                        setBubbleFullPageView(false);
+                        setBubbleListOpen(false);
+                      }}
+                      className={`w-full flex items-start gap-2.5 p-2 rounded-xl border text-left transition ${
+                        idx === bubbleIndex
+                          ? "bg-red-600/20 border-red-500/60 text-white"
+                          : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                      }`}
+                    >
+                      <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                        {idx + 1}
+                      </span>
+                      <span className="text-xs leading-snug line-clamp-2">
+                        {b.text || `Balão #${idx + 1}`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

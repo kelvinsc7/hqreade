@@ -49,12 +49,14 @@ import {
   getReadComicIds,
   getReadingProgressList,
   getSavedApiKey,
+  getSavedGeminiKey,
   getSavedRootFolderId,
   getSavedSagasSheetId,
   markComicAsRead,
   removeComicRating,
   removeReadingProgress,
   saveApiKey,
+  saveGeminiKey,
   saveRootFolderId,
   saveSagasSheetId,
   toggleFavorite,
@@ -101,6 +103,7 @@ export function HqLibrary() {
   const [libraryView, setLibraryView] = useState<"catalog" | "drive">("catalog");
 
   const [apiKey, setApiKey] = useState("");
+  const [geminiApiKey, setGeminiApiKey] = useState("");
   const [rootFolderId, setRootFolderId] = useState(DEFAULT_FOLDER_ID);
   const [sagasSheetId, setSagasSheetId] = useState(DEFAULT_SAGAS_SHEET_ID);
   const [currentFolderId, setCurrentFolderId] = useState(DEFAULT_FOLDER_ID);
@@ -137,6 +140,7 @@ export function HqLibrary() {
   // Modal de configurações
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftApiKey, setDraftApiKey] = useState("");
+  const [draftGeminiKey, setDraftGeminiKey] = useState("");
   const [draftFolderInput, setDraftFolderInput] = useState("");
   const [draftSagasInput, setDraftSagasInput] = useState("");
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -155,11 +159,14 @@ export function HqLibrary() {
   // Carregar preferências e dados locais
   useEffect(() => {
     const savedKey = getSavedApiKey();
+    const savedGemini = getSavedGeminiKey();
     const savedRoot = getSavedRootFolderId();
     const savedSagas = getSavedSagasSheetId();
 
     setApiKey(savedKey);
     setDraftApiKey(savedKey);
+    setGeminiApiKey(savedGemini);
+    setDraftGeminiKey(savedGemini);
     setRootFolderId(savedRoot);
     setCurrentFolderId(savedRoot);
     setDraftFolderInput(savedRoot);
@@ -654,12 +661,15 @@ export function HqLibrary() {
     const parsedSheet =
       extractGoogleSheetId(draftSagasInput) || DEFAULT_SAGAS_SHEET_ID;
     const cleanedKey = draftApiKey.trim();
+    const cleanedGemini = draftGeminiKey.trim();
 
     saveApiKey(cleanedKey);
+    saveGeminiKey(cleanedGemini);
     saveRootFolderId(parsedFolder);
     saveSagasSheetId(parsedSheet);
 
     setApiKey(cleanedKey);
+    setGeminiApiKey(cleanedGemini);
     setRootFolderId(parsedFolder);
     setSagasSheetId(parsedSheet);
     setBreadcrumbs([]);
@@ -714,6 +724,7 @@ export function HqLibrary() {
           source={activeComic.source}
           initialPage={activeComic.initialPage}
           nextComic={activeComic.nextComic}
+          geminiApiKey={geminiApiKey || undefined}
           onOpenNext={openFromNextRef}
           onClose={handleCloseReader}
         />
@@ -784,6 +795,7 @@ export function HqLibrary() {
             <button
               onClick={() => {
                 setDraftApiKey(apiKey);
+                setDraftGeminiKey(geminiApiKey);
                 setDraftFolderInput(rootFolderId);
                 setDraftSagasInput(sagasSheetId);
                 setSettingsError(null);
@@ -1827,6 +1839,19 @@ export function HqLibrary() {
                   value={draftApiKey}
                   onChange={(e) => setDraftApiKey(e.target.value)}
                   placeholder="AIzaSy..."
+                  className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-700 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-red-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-300 block">
+                  Gemini API Key (IA para Balões e Texto Nítido)
+                </label>
+                <input
+                  type="password"
+                  value={draftGeminiKey}
+                  onChange={(e) => setDraftGeminiKey(e.target.value)}
+                  placeholder="Opcional se já configurada no servidor..."
                   className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-700 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-red-500"
                 />
               </div>

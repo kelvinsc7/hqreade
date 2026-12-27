@@ -1,0 +1,185 @@
+import { NextRequest, NextResponse } from "next/server";
+
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+export type AiBubbleKind = "speech" | "thought" | "narration" | "shout";
+
+export interface AiBubbleResult {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  kind: AiBubbleKind;
+  index: number;
+}
+
+function resolveGeminiKey(request: NextRequest): string | null {
+  const headerKey = request.headers.get("x-gemini-api-key")?.trim();
+  if (headerKey) return headerKey;
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+  return envKey || null;
+}
+
+export async function POST(request: NextRequest) {
+  const apiKey = resolveGeminiKey(request);
+
+  if (!apiKey) {
+    return NextResponse.json(
+      {
+        code: "MISSING_GEMINI_KEY",
+        error: "GEMINI_API_KEY não configurada.",
+      },
+      { status: 400 }
+    );
+  }
+
+  try {
+    const body = (await request.json()) as {
+      imageBase64?: string;
+      mimeType?: string;
+      translateToPt?: boolean;
+    };
+
+    if (!body.imageBase64 || body.imageBase64.length < 100) {
+      return NextResponse.json(
+        { error: "Imagem da página ausente ou inválida." },
+        { status: 400 }
+      );
+    }
+
+    const mimeType = body.mimeType || "image/jpeg";
+    const translateToPt = Boolean(body.translateToPt);
+
+    const prompt = [
+      "You are an expert comic book lettering and panel-layout analyzer.",
+      "Detect EVERY real speech bubble, thought bubble, and narration/caption box on this comic book page.",
+      "STRICT RULES:",
+      "1. IGNORE sound effects / onomatopoeia (e.g. BANG, FWOOSH, GRRRR, CHOMPF), big comic titles/logos, credit bars at the bottom, clouds, teeth, smoke, or background artwork.",
+      "2. Order the bubbles STRICTLY in Western comic reading order: panel by panel (top-to-bottom, left-to-right), and within each panel top-to-bottom, left-to-right.",
+      "3. For each bubble, return its tight bounding box as box_2d = [ymin, xmin, ymax, xmax] with integers from 0 to 1000.",
+      translateToPt
+        ? "4. Transcribe the text inside each bubble and translate it into natural, fluent Brazilian Portuguese (PT-BR). Reconstruct any blurry or low-resolution letters accurately using comic dialogue context."
+        : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
+      "5. Classify kind as 'speech', 'thought', 'narration', or 'shout'.",
+      "6. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty bubbles array.",
+    ].join("\n");
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const geminiRes = await fetch(geminiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  mimeType,
+                  data: body.imageBase64,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              bubbles: {
+                type: "ARRAY",
+                items: {
+                  type: "OBJECT",
+                  properties: {
+                    box_2d: {
+                      type: "ARRAY",
+                      items: { type: "INTEGER" },
+                      description: "[ymin, xmin, ymax, xmax] normalized 0-1000",
+                    },
+                    text: { type: "STRING" },
+                    kind: {
+                      type: "STRING",
+                      enum: ["speech", "thought", "narration", "shout"],
+                    },
+                  },
+                  required: ["box_2d", "text", "kind"],
+                },
+              },
+            },
+            required: ["bubbles"],
+          },
+        },
+      }),
+    });
+
+    if (!geminiRes.ok) {
+      const errText = await geminiRes.text().catch(() => "");
+      console.error("Gemini API error:", geminiRes.status, errText.slice(0, 300));
+      return NextResponse.json(
+        {
+          code: "GEMINI_ERROR",
+          error: `Erro na API Gemini (${geminiRes.status}).`,
+        },
+        { status: geminiRes.status }
+      );
+    }
+
+    const data = (await geminiRes.json()) as {
+      candidates?: {
+        content?: { parts?: { text?: string }[] };
+      }[];
+    };
+
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const parsed = JSON.parse(rawText) as {
+      bubbles?: {
+        box_2d?: number[];
+        text?: string;
+        kind?: AiBubbleKind;
+      }[];
+    };
+
+    const bubbles: AiBubbleResult[] = [];
+    for (const item of parsed.bubbles || []) {
+      const box = item.box_2d;
+      const text = (item.text || "").trim();
+      if (!Array.isArray(box) || box.length !== 4 || !text) continue;
+
+      const ymin = Math.max(0, Math.min(1000, Number(box[0]))) / 1000;
+      const xmin = Math.max(0, Math.min(1000, Number(box[1]))) / 1000;
+      const ymax = Math.max(0, Math.min(1000, Number(box[2]))) / 1000;
+      const xmax = Math.max(0, Math.min(1000, Number(box[3]))) / 1000;
+
+      const w = Math.max(0.04, xmax - xmin);
+      const h = Math.max(0.025, ymax - ymin);
+      if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
+
+      bubbles.push({
+        x: xmin,
+        y: ymin,
+        w,
+        h,
+        text,
+        kind: item.kind || "speech",
+        index: bubbles.length,
+      });
+    }
+
+    return NextResponse.json({
+      bubbles,
+      model: GEMINI_MODEL,
+      source: "ai",
+    });
+  } catch (err) {
+    console.error("Erro na rota /api/ai/bubbles:", err);
+    return NextResponse.json(
+      { error: "Erro ao processar detecção de balões com IA." },
+      { status: 500 }
+    );
+  }
+}

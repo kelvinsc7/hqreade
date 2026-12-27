@@ -9,6 +9,7 @@ import {
 import type { SagaStatus } from "@/app/api/sagas/route";
 
 const KEY_API = "hqread_drive_api_key";
+const KEY_GEMINI_API = "hqread_gemini_api_key";
 const KEY_ROOT_FOLDER = "hqread_root_folder_id";
 const KEY_SAGAS_SHEET = "hqread_sagas_sheet_id";
 const KEY_PROGRESS = "hqread_reading_progress";
@@ -37,6 +38,21 @@ export function saveApiKey(apiKey: string): void {
     window.localStorage.setItem(KEY_API, cleaned);
   } else {
     window.localStorage.removeItem(KEY_API);
+  }
+}
+
+export function getSavedGeminiKey(): string {
+  if (!isBrowser()) return "";
+  return window.localStorage.getItem(KEY_GEMINI_API) || "";
+}
+
+export function saveGeminiKey(apiKey: string): void {
+  if (!isBrowser()) return;
+  const cleaned = apiKey.trim();
+  if (cleaned) {
+    window.localStorage.setItem(KEY_GEMINI_API, cleaned);
+  } else {
+    window.localStorage.removeItem(KEY_GEMINI_API);
   }
 }
 

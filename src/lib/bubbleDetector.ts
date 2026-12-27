@@ -7,6 +7,8 @@ export interface BubbleMask {
   alpha: Uint8Array;
 }
 
+export type BubbleKind = "speech" | "thought" | "narration" | "shout";
+
 export interface BubbleBox {
   /** Coordenadas normalizadas (0..1) relativas à imagem da página */
   x: number;
@@ -15,6 +17,10 @@ export interface BubbleBox {
   h: number;
   index: number;
   panelIndex: number;
+  /** Texto transcrito/reconstruído pela IA (para leitura nítida em scans borrados) */
+  text?: string;
+  kind?: BubbleKind;
+  source?: "ai" | "local";
   /** Máscara exata da silhueta do balão para recorte sem fundo atrás */
   mask?: BubbleMask;
 }
