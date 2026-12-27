@@ -2,13 +2,16 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BookOpen,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Focus,
+  GripVertical,
   Languages,
   LayoutGrid,
   ListOrdered,
@@ -128,6 +131,7 @@ export function ComicBookReader({
   const [bubbleIndex, setBubbleIndex] = useState(0);
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
   const [bubbleListOpen, setBubbleListOpen] = useState(false);
+  const [dragItemIndex, setDragItemIndex] = useState<number | null>(null);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiPreloadProgress, setAiPreloadProgress] = useState<{
     done: number;
@@ -1610,21 +1614,21 @@ export function ComicBookReader({
     return { left, top, width: outW, height: outH };
   })();
 
-  const panelCameraTransform = (() => {
+  const panelCamera = (() => {
     if (bubbleFullPageView) {
-      return "translate3d(0px, 0px, 0px) scale(1)";
+      return { dx: 0, dy: 0, s: 1 };
     }
 
     if (bubbleFocus) {
       const s = 2.6;
       const dx = (0.5 - bubbleFocus.x) * panelStageSize.w * s;
       const dy = (0.5 - bubbleFocus.y) * panelStageSize.h * s;
-      return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s})`;
+      return { dx, dy, s };
     }
 
     // Modo Balões: página no fundo fica sempre em tamanho normal (100%)
     if (readerMode === "bubble") {
-      return "translate3d(0px, 0px, 0px) scale(1)";
+      return { dx: 0, dy: 0, s: 1 };
     }
 
     // Modo Quadros: câmera faz zoom suave quadro por quadro
@@ -1643,14 +1647,144 @@ export function ComicBookReader({
     const dx = (0.5 - centerX) * panelStageSize.w * s;
     const dy = (0.5 - centerY) * panelStageSize.h * s;
 
-    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(3)})`;
+    return { dx, dy, s };
   })();
+
+  const panelCameraTransform = `translate3d(${panelCamera.dx.toFixed(1)}px, ${panelCamera.dy.toFixed(1)}px, 0px) scale(${panelCamera.s.toFixed(3)})`;
+
+  // Posição exata na tela do balão clicado no Modo Quadros (sobresai no próprio local, igual ao Modo Balões!)
+  const panelTappedGeometry = (() => {
+    if (
+      readerMode !== "panel" ||
+      !panelTappedBubble ||
+      bubbleFullPageView ||
+      viewport.width === 0
+    ) {
+      return null;
+    }
+
+    const { dx, dy, s } = panelCamera;
+    const cxNorm = panelTappedBubble.x + panelTappedBubble.w / 2;
+    const cyNorm = panelTappedBubble.y + panelTappedBubble.h / 2;
+
+    const screenCx =
+      viewport.width / 2 + dx + (cxNorm - 0.5) * panelStageSize.w * s;
+    const screenCy =
+      viewport.height / 2 + dy + (cyNorm - 0.5) * panelStageSize.h * s;
+
+    const rawW = panelTappedBubble.w * panelStageSize.w * s;
+    const rawH = panelTappedBubble.h * panelStageSize.h * s;
+
+    const txtLen = panelTappedBubble.text?.length || 0;
+    const isLong = txtLen > 160;
+    const maxW = Math.min(viewport.width - 20, viewport.width * (isLong ? 0.88 : 0.8));
+    const maxH = Math.round(viewport.height * 0.42);
+
+    const outW = showCrispPanelTapped
+      ? Math.min(maxW, Math.max(isLong ? 240 : 185, Math.round(rawW * 1.35)))
+      : Math.min(maxW, Math.max(170, Math.round(rawW * 1.45)));
+    const outH = Math.min(maxH, Math.max(64, Math.round(rawH * 1.45)));
+
+    const margin = 10;
+    const topSafe = showHud ? 62 : 12;
+    const bottomSafe = showHud ? 128 : 16;
+
+    const left = Math.max(
+      margin,
+      Math.min(viewport.width - outW - margin, Math.round(screenCx - outW / 2))
+    );
+    const top = Math.max(
+      topSafe,
+      Math.min(
+        viewport.height - Math.min(outH, maxH) - bottomSafe,
+        Math.round(screenCy - outH / 2)
+      )
+    );
+
+    return { left, top, width: outW, height: outH, maxHeight: maxH };
+  })();
+
+  // Reordenar quadros ou balões (arrasta e solta ou setas ↑/↓) e salvar no cache persistente
+  const reorderGuidedItems = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+
+      const cacheKey = `${currentPage}:${translateToPt ? "pt" : "orig"}`;
+      const aiKey = `${source.id}:${currentPage}:${translateToPt ? "pt" : "orig"}`;
+
+      if (readerMode === "panel") {
+        if (fromIndex >= panels.length || toIndex >= panels.length) return;
+        const nextPanels = [...panels];
+        const [moved] = nextPanels.splice(fromIndex, 1);
+        nextPanels.splice(toIndex, 0, moved);
+        const reindexed = nextPanels.map((p, i) => ({ ...p, index: i }));
+
+        setPanels(reindexed);
+        setPanelIndex(toIndex);
+        detectionCacheRef.current.set(cacheKey, {
+          panels: reindexed,
+          bubbles,
+        });
+        aiPageCacheRef.current.set(aiKey, {
+          panels: reindexed,
+          bubbles,
+        });
+        saveCachedAiPage(source.id, currentPage, translateToPt, {
+          panels: reindexed,
+          bubbles: bubbles.map((b, i) => ({
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            text: b.text || "",
+            kind: b.kind,
+            index: i,
+          })),
+        });
+      } else if (readerMode === "bubble") {
+        if (fromIndex >= bubbles.length || toIndex >= bubbles.length) return;
+        const nextBubbles = [...bubbles];
+        const [moved] = nextBubbles.splice(fromIndex, 1);
+        nextBubbles.splice(toIndex, 0, moved);
+        const reindexed = nextBubbles.map((b, i) => ({ ...b, index: i }));
+
+        setBubbles(reindexed);
+        setBubbleIndex(toIndex);
+        detectionCacheRef.current.set(cacheKey, {
+          panels,
+          bubbles: reindexed,
+        });
+        aiPageCacheRef.current.set(aiKey, {
+          panels,
+          bubbles: reindexed,
+        });
+        saveCachedAiPage(source.id, currentPage, translateToPt, {
+          panels,
+          bubbles: reindexed.map((b, i) => ({
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            text: b.text || "",
+            kind: b.kind,
+            index: i,
+          })),
+        });
+      }
+    },
+    [readerMode, panels, bubbles, currentPage, translateToPt, source.id]
+  );
 
   const handlePanelPointerAction = (
     clientX: number,
     clientY: number,
     rect: DOMRect
   ) => {
+    if (panelTappedBubble) {
+      setPanelTappedBubble(null);
+      return;
+    }
+
     const now = Date.now();
     const relX = (clientX - rect.left) / Math.max(rect.width, 1);
 
@@ -1762,7 +1896,7 @@ export function ComicBookReader({
               title="Modo Livro 3D"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Livro</span>
+              <span className="hidden md:inline">Livro</span>
             </button>
             <button
               onClick={() => selectReaderMode("panel")}
@@ -1786,7 +1920,7 @@ export function ComicBookReader({
               title="Modo Balões — página fixa e apenas o balão salta ampliado"
             >
               <MessageSquareText className="w-3.5 h-3.5" />
-              <span>Balões</span>
+              <span className="hidden md:inline">Balões</span>
             </button>
             <button
               onClick={() => selectReaderMode("scroll")}
@@ -2056,9 +2190,7 @@ export function ComicBookReader({
                     );
                   })
                   .map((b, idx) => {
-                    const showInlineAi = Boolean(
-                      (panelBubbleOverlay || translateToPt) && b.text
-                    );
+                    const showInlineAi = Boolean(panelBubbleOverlay && b.text);
                     const isSelected = panelTappedBubble?.index === b.index;
                     return (
                       <button
@@ -2154,71 +2286,92 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Pop-Out de Zoom ao clicar em um balão no Modo Quadros (funciona com IA ou imagem original!) */}
-            {readerMode === "panel" && panelTappedBubble && (
-              <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPanelTappedBubble(null);
-                }}
-                className="fixed inset-0 z-35 flex flex-col items-center justify-center gap-3 bg-black/50 backdrop-blur-[2px] px-4"
-              >
+            {/* Pop-Out de Zoom no próprio local do balão clicado no Modo Quadros (sem esmaecer o fundo, igual ao Modo Balões!) */}
+            {readerMode === "panel" &&
+              panelTappedBubble &&
+              panelTappedGeometry && (
                 <div
-                  onClick={(e) => e.stopPropagation()}
-                  className="hq-bubble-popout max-w-[90vw] sm:max-w-md w-auto flex flex-col items-center"
+                  key={`panel-popout-${currentPage}-${panelTappedBubble.index}-${translateToPt}-${showCrispPanelTapped}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPanelTappedBubble(null);
+                  }}
+                  style={{
+                    left: `${panelTappedGeometry.left}px`,
+                    top: `${panelTappedGeometry.top}px`,
+                    width: `${panelTappedGeometry.width}px`,
+                  }}
+                  className="hq-bubble-popout fixed z-30 flex flex-col items-center cursor-pointer"
                 >
                   {showCrispPanelTapped ? (
-                    <div
-                      className={`px-4 py-3 text-center leading-snug tracking-tight max-h-[55dvh] overflow-y-auto shadow-2xl ${
-                        panelTappedBubble.kind === "narration"
-                          ? "rounded-md bg-amber-100 text-zinc-950 border-2 border-zinc-950 font-semibold"
-                          : panelTappedBubble.kind === "thought"
-                            ? "rounded-3xl bg-white text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
-                            : panelTappedBubble.kind === "shout"
-                              ? "rounded-2xl bg-white text-zinc-950 border-[3px] border-red-600 font-black uppercase"
-                              : "rounded-[24px] bg-white text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
-                      }`}
-                    >
-                      <span className="block text-sm sm:text-base break-words">
-                        {panelTappedBubble.text}
-                      </span>
-                    </div>
+                    (() => {
+                      const txtLen = panelTappedBubble.text?.length || 0;
+                      const isLong = txtLen > 160;
+                      const isMedium = txtLen > 75 && txtLen <= 160;
+                      return (
+                        <div
+                          style={{
+                            maxHeight: `${panelTappedGeometry.maxHeight}px`,
+                          }}
+                          className={`w-full overflow-y-auto text-center tracking-tight ${
+                            isLong
+                              ? "px-2.5 py-1.5 leading-tight"
+                              : isMedium
+                                ? "px-3 py-2 leading-snug"
+                                : "px-3.5 py-2.5 leading-snug"
+                          } ${
+                            panelTappedBubble.kind === "narration"
+                              ? "rounded-md bg-amber-100/95 text-zinc-950 border-2 border-zinc-950 font-semibold"
+                              : panelTappedBubble.kind === "thought"
+                                ? "rounded-2xl bg-white/95 text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
+                                : panelTappedBubble.kind === "shout"
+                                  ? "rounded-2xl bg-white/95 text-zinc-950 border-[3px] border-red-600 font-black uppercase"
+                                  : "rounded-[20px] bg-white/95 text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
+                          }`}
+                        >
+                          <span
+                            className={`block break-words ${
+                              isLong
+                                ? "text-[11px] sm:text-xs"
+                                : isMedium
+                                  ? "text-xs sm:text-[13px]"
+                                  : "text-[13px] sm:text-sm"
+                            }`}
+                          >
+                            {panelTappedBubble.text}
+                          </span>
+                        </div>
+                      );
+                    })()
                   ) : (
-                    <div className="rounded-2xl overflow-hidden bg-white shadow-2xl border-2 border-white/80 p-1">
-                      <canvas
-                        ref={panelTappedCanvasRef}
-                        className="max-w-[85vw] sm:max-w-md max-h-[50dvh] w-auto h-auto object-contain rounded-xl block"
-                      />
-                    </div>
+                    <canvas
+                      ref={panelTappedCanvasRef}
+                      style={{
+                        maxHeight: `${panelTappedGeometry.maxHeight}px`,
+                      }}
+                      className="w-full h-auto object-contain rounded-xl block"
+                    />
                   )}
 
-                  <div className="mt-2.5 flex items-center gap-2">
-                    {panelTappedBubble.text && (
-                      <button
-                        type="button"
-                        onClick={() => setCrispTextMode((v) => !v)}
-                        className={`flex items-center gap-1 px-3 py-1 rounded-full border text-xs font-semibold shadow transition active:scale-95 ${
-                          crispTextMode
-                            ? "bg-amber-500 border-amber-400 text-zinc-950"
-                            : "bg-zinc-900/95 border-zinc-700 text-zinc-100"
-                        }`}
-                      >
-                        <Type className="w-3.5 h-3.5" />
-                        <span>{crispTextMode ? "Texto IA" : "Original"}</span>
-                      </button>
-                    )}
+                  {panelTappedBubble.text && (
                     <button
                       type="button"
-                      onClick={() => setPanelTappedBubble(null)}
-                      className="flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-900/95 border border-zinc-700 text-xs font-semibold text-zinc-200 shadow active:scale-95"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setCrispTextMode((v) => !v);
+                      }}
+                      className={`mt-1.5 flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10px] font-semibold shadow-lg transition active:scale-95 ${
+                        crispTextMode
+                          ? "bg-amber-500 border-amber-400 text-zinc-950"
+                          : "bg-zinc-900/95 border-zinc-700 text-zinc-100"
+                      }`}
                     >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Fechar</span>
+                      <Type className="w-3 h-3" />
+                      <span>{crispTextMode ? "Texto IA" : "Original"}</span>
                     </button>
-                  </div>
+                  )}
                 </div>
-              </div>
-            )}
+              )}
 
             {/* Aviso discreto apenas quando a página atual ainda está sendo lida pela IA (nunca cobre o topo!) */}
             {aiAnalyzing && (
@@ -2230,21 +2383,26 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Painel de Lista/Ordem dos Balões ou Quadros para pular direto */}
+            {/* Painel de Lista/Ordem dos Balões ou Quadros (arraste e solte ou use ↑/↓ para reordenar!) */}
             {isGuidedMode &&
               bubbleListOpen &&
               (readerMode === "panel" ? panels.length > 0 : bubbles.length > 0) && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="fixed bottom-32 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[50dvh] overflow-y-auto"
+                  className="fixed bottom-32 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[52dvh] overflow-y-auto"
                 >
-                  <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
-                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
-                      <ListOrdered className="w-4 h-4 text-red-500" />
-                      {readerMode === "panel"
-                        ? `Ordem dos Quadros — Pág. ${currentPage}`
-                        : `Ordem dos Balões — Pág. ${currentPage}`}
-                    </span>
+                  <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
+                    <div>
+                      <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                        <ListOrdered className="w-4 h-4 text-red-500" />
+                        {readerMode === "panel"
+                          ? `Ordem dos Quadros — Pág. ${currentPage}`
+                          : `Ordem dos Balões — Pág. ${currentPage}`}
+                      </span>
+                      <span className="text-[10px] text-zinc-400">
+                        Arraste ou use ↑/↓ para ajustar a ordem de leitura
+                      </span>
+                    </div>
                     <button
                       onClick={() => setBubbleListOpen(false)}
                       className="text-zinc-400 hover:text-white"
@@ -2256,48 +2414,124 @@ export function ComicBookReader({
                   <div className="space-y-1.5">
                     {readerMode === "panel"
                       ? panels.map((_, idx) => (
-                          <button
+                          <div
                             key={idx}
-                            onClick={() => {
-                              setPanelIndex(idx);
-                              setBubbleFullPageView(false);
-                              setBubbleListOpen(false);
+                            draggable
+                            onDragStart={() => setDragItemIndex(idx)}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={() => {
+                              if (dragItemIndex !== null) {
+                                reorderGuidedItems(dragItemIndex, idx);
+                              }
+                              setDragItemIndex(null);
                             }}
-                            className={`w-full flex items-center gap-2.5 p-2 rounded-xl border text-left transition ${
-                              idx === panelIndex
-                                ? "bg-red-600/20 border-red-500/60 text-white"
-                                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                            onDragEnd={() => setDragItemIndex(null)}
+                            className={`w-full flex items-center gap-2 p-2 rounded-xl border transition ${
+                              dragItemIndex === idx
+                                ? "opacity-50 border-amber-400 bg-zinc-800"
+                                : idx === panelIndex
+                                  ? "bg-red-600/20 border-red-500/60 text-white"
+                                  : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
                             }`}
                           >
-                            <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
-                              {idx + 1}
-                            </span>
-                            <span className="text-xs font-medium">
-                              Quadro #{idx + 1}
-                            </span>
-                          </button>
+                            <GripVertical className="w-4 h-4 text-zinc-500 shrink-0 cursor-grab active:cursor-grabbing" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPanelIndex(idx);
+                                setBubbleFullPageView(false);
+                                setBubbleListOpen(false);
+                              }}
+                              className="flex-1 flex items-center gap-2 text-left min-w-0"
+                            >
+                              <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                                {idx + 1}
+                              </span>
+                              <span className="text-xs font-medium truncate">
+                                Quadro #{idx + 1}
+                              </span>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => reorderGuidedItems(idx, idx - 1)}
+                                className="w-6 h-6 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 flex items-center justify-center text-zinc-200"
+                                aria-label="Mover para cima"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === panels.length - 1}
+                                onClick={() => reorderGuidedItems(idx, idx + 1)}
+                                className="w-6 h-6 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 flex items-center justify-center text-zinc-200"
+                                aria-label="Mover para baixo"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
                         ))
                       : bubbles.map((b, idx) => (
-                          <button
+                          <div
                             key={idx}
-                            onClick={() => {
-                              setBubbleIndex(idx);
-                              setBubbleFullPageView(false);
-                              setBubbleListOpen(false);
+                            draggable
+                            onDragStart={() => setDragItemIndex(idx)}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={() => {
+                              if (dragItemIndex !== null) {
+                                reorderGuidedItems(dragItemIndex, idx);
+                              }
+                              setDragItemIndex(null);
                             }}
-                            className={`w-full flex items-start gap-2.5 p-2 rounded-xl border text-left transition ${
-                              idx === bubbleIndex
-                                ? "bg-red-600/20 border-red-500/60 text-white"
-                                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                            onDragEnd={() => setDragItemIndex(null)}
+                            className={`w-full flex items-center gap-2 p-2 rounded-xl border transition ${
+                              dragItemIndex === idx
+                                ? "opacity-50 border-amber-400 bg-zinc-800"
+                                : idx === bubbleIndex
+                                  ? "bg-red-600/20 border-red-500/60 text-white"
+                                  : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
                             }`}
                           >
-                            <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
-                              {idx + 1}
-                            </span>
-                            <span className="text-xs leading-snug line-clamp-2">
-                              {b.text || `Balão #${idx + 1}`}
-                            </span>
-                          </button>
+                            <GripVertical className="w-4 h-4 text-zinc-500 shrink-0 cursor-grab active:cursor-grabbing" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBubbleIndex(idx);
+                                setBubbleFullPageView(false);
+                                setBubbleListOpen(false);
+                              }}
+                              className="flex-1 flex items-start gap-2 text-left min-w-0"
+                            >
+                              <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                                {idx + 1}
+                              </span>
+                              <span className="text-xs leading-snug line-clamp-2">
+                                {b.text || `Balão #${idx + 1}`}
+                              </span>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => reorderGuidedItems(idx, idx - 1)}
+                                className="w-6 h-6 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 flex items-center justify-center text-zinc-200"
+                                aria-label="Mover para cima"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === bubbles.length - 1}
+                                onClick={() => reorderGuidedItems(idx, idx + 1)}
+                                className="w-6 h-6 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 flex items-center justify-center text-zinc-200"
+                                aria-label="Mover para baixo"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
                         ))}
                   </div>
                 </div>
@@ -2606,11 +2840,11 @@ export function ComicBookReader({
                     setPanelBubbleOverlay((v) => !v);
                   }}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                    panelBubbleOverlay || translateToPt
+                    panelBubbleOverlay
                       ? "bg-amber-500 border-amber-400 text-zinc-950"
                       : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
                   }`}
-                  title="Sobrepor balões reescritos pela IA dentro do quadro em zoom"
+                  title="Exibir todos os balões reescritos pela IA sobre o quadro"
                 >
                   <MessageSquareText className="w-3.5 h-3.5" />
                   <span>Balões IA</span>
@@ -2621,13 +2855,7 @@ export function ComicBookReader({
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    setTranslateToPt((prev) => {
-                      const next = !prev;
-                      if (next && readerMode === "panel") {
-                        setPanelBubbleOverlay(true);
-                      }
-                      return next;
-                    });
+                    setTranslateToPt((prev) => !prev);
                   }}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
                     translateToPt
