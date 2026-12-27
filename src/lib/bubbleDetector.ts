@@ -25,11 +25,11 @@ function isBrightBubblePixel(r: number, g: number, b: number): boolean {
   const minC = Math.min(r, g, b);
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const sat = maxC - minC;
-  // Cobre balões brancos, off-white vintage e caixas de narração pastel (rosa Spider-Gwen, amarelo Deadpool, bege, azul claro)
-  return lum >= 188 && sat <= 95;
+  // Cobre balões brancos, off-white vintage e caixas de narração pastel (rosa, amarelo, bege, azul claro)
+  return lum >= 200 && sat <= 85;
 }
 
-function isContrastInkPixel(
+function isInteriorLetterInk(
   r: number,
   g: number,
   b: number,
@@ -39,13 +39,15 @@ function isContrastInkPixel(
 ): boolean {
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
-  // Texto preto clássico OU texto colorido (ex: rosa escuro em caixa rosa clara)
-  return lum <= 118 || bgLum - lum >= 48;
+  // Tinta escura (texto preto) OU alto contraste em caixas pastel (ex: rosa escuro em caixa rosa clara)
+  return lum <= 110 || bgLum - lum >= 62;
 }
 
 /**
  * Detecta especificamente BALÕES DE FALA e CAIXAS DE NARRAÇÃO em uma página de HQ
- * e os ordena na ordem exata de leitura (respeitando a ordem dos quadros!).
+ * usando verificação estrita de TEXTO INTERNO (tinta cercada pelo interior claro do balão,
+ * eliminando falsos positivos como nuvens, fumaça, neve ou reflexos) e ordena
+ * rigorosamente por ordem de leitura (Quadro -> Cima->Baixo -> Esquerda->Direita).
  */
 export function detectSpeechBubblesFromRgba(
   data: Uint8ClampedArray,
@@ -69,25 +71,30 @@ export function detectSpeechBubblesFromRgba(
     }
   }
 
-  // Connected-components (BFS) nas regiões claras para achar o interior de cada balão
-  const visited = new Uint8Array(totalPixels);
+  // Connected-components (BFS) nas regiões claras (com rótulo de componente para checar interior exato!)
+  const compId = new Int32Array(totalPixels);
   const queue = new Int32Array(totalPixels);
   const candidates: CandidateBox[] = [];
 
-  const minW = Math.max(16, Math.floor(width * 0.055));
-  const maxW = Math.floor(width * 0.58);
+  const minW = Math.max(18, Math.floor(width * 0.055));
+  const maxW = Math.floor(width * 0.55);
   const minH = Math.max(12, Math.floor(height * 0.024));
-  const maxH = Math.floor(height * 0.30);
+  const maxH = Math.floor(height * 0.28);
+
+  let nextComp = 0;
 
   for (let y = 2; y < height - 2; y++) {
     for (let x = 2; x < width - 2; x++) {
       const startIdx = y * width + x;
-      if (!brightMask[startIdx] || visited[startIdx]) continue;
+      if (!brightMask[startIdx] || compId[startIdx] !== 0) continue;
+
+      nextComp += 1;
+      const cid = nextComp;
 
       let head = 0;
       let tail = 0;
       queue[tail++] = startIdx;
-      visited[startIdx] = 1;
+      compId[startIdx] = cid;
 
       let x0 = x;
       let y0 = y;
@@ -117,32 +124,31 @@ export function detectSpeechBubblesFromRgba(
           touchesEdge = true;
         }
 
-        // 4 vizinhos
         if (cx > 0) {
           const n = idx - 1;
-          if (brightMask[n] && !visited[n]) {
-            visited[n] = 1;
+          if (brightMask[n] && compId[n] === 0) {
+            compId[n] = cid;
             queue[tail++] = n;
           }
         }
         if (cx < width - 1) {
           const n = idx + 1;
-          if (brightMask[n] && !visited[n]) {
-            visited[n] = 1;
+          if (brightMask[n] && compId[n] === 0) {
+            compId[n] = cid;
             queue[tail++] = n;
           }
         }
         if (cy > 0) {
           const n = idx - width;
-          if (brightMask[n] && !visited[n]) {
-            visited[n] = 1;
+          if (brightMask[n] && compId[n] === 0) {
+            compId[n] = cid;
             queue[tail++] = n;
           }
         }
         if (cy < height - 1) {
           const n = idx + width;
-          if (brightMask[n] && !visited[n]) {
-            visited[n] = 1;
+          if (brightMask[n] && compId[n] === 0) {
+            compId[n] = cid;
             queue[tail++] = n;
           }
         }
@@ -155,68 +161,86 @@ export function detectSpeechBubblesFromRgba(
       if (bw < minW || bw > maxW || bh < minH || bh > maxH) continue;
 
       const aspect = bw / bh;
-      if (aspect > 6.0 || aspect < 0.35) continue;
+      if (aspect > 5.8 || aspect < 0.38) continue;
 
       const boxArea = bw * bh;
       const fillRatio = count / boxArea;
-      // Balões/caixas têm preenchimento compacto (evita sarjetas em L ou nuvens finas)
-      if (fillRatio < 0.38) continue;
-
-      // Verificar presença de TEXTO (tinta escura + várias transições claro<->escuro) dentro da caixa
-      const padX = Math.max(2, Math.floor(bw * 0.08));
-      const padY = Math.max(2, Math.floor(bh * 0.1));
-      const ix0 = x0 + padX;
-      const ix1 = Math.max(ix0 + 1, x1 - padX);
-      const iy0 = y0 + padY;
-      const iy1 = Math.max(iy0 + 1, y1 - padY);
+      if (fillRatio < 0.42) continue;
 
       const bgR = sumR / count;
       const bgG = sumG / count;
       const bgB = sumB / count;
 
-      let inkPixels = 0;
-      let brightPixels = 0;
-      let innerArea = 0;
-      let transitions = 0;
+      // VERIFICAÇÃO ESTRITA DE TEXTO INTERNO:
+      // Só conta pixels de tinta que estão ESTRITAMENTE entre o primeiro e o último pixel
+      // DESTE componente claro na mesma linha horizontal (nunca conta fundo escuro fora da nuvem/balão!).
+      let interiorPixels = 0;
+      let interiorInkPixels = 0;
+      let totalTextTransitions = 0;
+      let textLikeRows = 0;
 
-      for (let py = iy0; py <= iy1; py++) {
+      for (let py = y0 + 1; py <= y1 - 1; py++) {
+        // Achar o span esquerdo..direito deste componente na linha py
+        let leftBright = -1;
+        let rightBright = -1;
+        for (let px = x0; px <= x1; px++) {
+          if (compId[py * width + px] === cid) {
+            if (leftBright === -1) leftBright = px;
+            rightBright = px;
+          }
+        }
+
+        if (leftBright === -1 || rightBright - leftBright < 8) continue;
+
+        let rowTransitions = 0;
         let prevInk = false;
-        for (let px = ix0; px <= ix1; px++) {
+
+        for (let px = leftBright + 1; px <= rightBright - 1; px++) {
           const pIdx = py * width + px;
           const po = pIdx * 4;
-          innerArea += 1;
-          const isInk = isContrastInkPixel(
-            data[po],
-            data[po + 1],
-            data[po + 2],
-            bgR,
-            bgG,
-            bgB
-          );
-          if (isInk) inkPixels += 1;
-          if (brightMask[pIdx] === 1) brightPixels += 1;
-          if (px > ix0 && isInk !== prevInk) {
-            transitions += 1;
+          interiorPixels += 1;
+
+          const isInk =
+            compId[pIdx] !== cid &&
+            isInteriorLetterInk(
+              data[po],
+              data[po + 1],
+              data[po + 2],
+              bgR,
+              bgG,
+              bgB
+            );
+
+          if (isInk) interiorInkPixels += 1;
+          if (px > leftBright + 1 && isInk !== prevInk) {
+            rowTransitions += 1;
           }
           prevInk = isInk;
         }
+
+        totalTextTransitions += rowTransitions;
+        // Uma linha de texto real dentro do balão tem pelo menos 4 transições (2+ letras)
+        if (rowTransitions >= 4) {
+          textLikeRows += 1;
+        }
       }
 
-      if (innerArea <= 0) continue;
-      const inkRatio = inkPixels / innerArea;
-      const innerBrightRatio = brightPixels / innerArea;
+      if (interiorPixels <= 0) continue;
+      const interiorInkRatio = interiorInkPixels / interiorPixels;
 
-      // Texto real dentro de balão tem entre 2.5% e 46% de tinta escura,
-      // fundo majoritariamente claro (>= 35%) e muitas transições horizontais de letras
-      if (inkRatio < 0.025 || inkRatio > 0.46) continue;
-      if (innerBrightRatio < 0.35) continue;
-      if (transitions < 14) continue;
+      // Assinatura inequívoca de texto dentro de um balão de fala:
+      // - Entre 3% e 42% de tinta estritamente INTERNA
+      // - Pelo menos 4 linhas horizontais com múltiplas letras (transições >= 4)
+      // - Pelo menos 24 transições totais de letras dentro do balão
+      if (interiorInkRatio < 0.03 || interiorInkRatio > 0.42) continue;
+      if (textLikeRows < 4) continue;
+      if (totalTextTransitions < 24) continue;
 
       candidates.push({ x0, y0, x1, y1, brightCount: count });
     }
   }
 
-  // Remover caixas totalmente contidas dentro de outra caixa maior (ex: interior de letras O/D)
+  // Remover caixas totalmente contidas dentro de outra caixa maior
   const deduped = candidates.filter((a, i) => {
     for (let j = 0; j < candidates.length; j++) {
       if (i === j) continue;
@@ -235,9 +259,9 @@ export function detectSpeechBubblesFromRgba(
     return true;
   });
 
-  // Converter para coordenadas normalizadas (0..1) com margem confortável (2%) ao redor do balão
-  const padNormX = 0.022;
-  const padNormY = 0.016;
+  // Converter para coordenadas normalizadas (0..1) com leve margem de respiro (1.8%)
+  const padNormX = 0.018;
+  const padNormY = 0.014;
 
   const rawBubbles = deduped.map((c) => {
     const x = Math.max(0, c.x0 / width - padNormX);
@@ -249,7 +273,6 @@ export function detectSpeechBubblesFromRgba(
     const cx = x + w / 2;
     const cy = y + h / 2;
 
-    // Vincular o balão ao quadro correspondente (para garantir ordem perfeita de leitura!)
     let bestPanelIdx = 0;
     let bestDist = Infinity;
     for (let pIdx = 0; pIdx < panels.length; pIdx++) {
@@ -271,9 +294,7 @@ export function detectSpeechBubblesFromRgba(
     return { x, y, w, h, cx, cy, panelIndex: bestPanelIdx };
   });
 
-  // Ordenar estritamente:
-  // 1) Por ordem do Quadro (Panel 1 -> Panel 2 -> Panel 3...)
-  // 2) Dentro do mesmo quadro: de cima para baixo (com tolerância de linha 4.5%) e esquerda para direita
+  // Ordenar estritamente: Quadro -> Cima->Baixo (tolerância 4.5%) -> Esquerda->Direita
   rawBubbles.sort((a, b) => {
     if (a.panelIndex !== b.panelIndex) return a.panelIndex - b.panelIndex;
     const sameRow = Math.abs(a.y - b.y) < 0.045;
@@ -293,9 +314,6 @@ export function detectSpeechBubblesFromRgba(
   return { bubbles, panels };
 }
 
-/**
- * Helper para rodar no navegador direto sobre um HTMLCanvasElement renderizado.
- */
 export function detectSpeechBubblesFromCanvas(
   sourceCanvas: HTMLCanvasElement,
   options?: { isCoverPage?: boolean }

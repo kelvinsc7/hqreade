@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Focus,
   LayoutGrid,
   Loader2,
   Maximize2,
@@ -32,6 +33,7 @@ import {
   BubbleBox,
   detectSpeechBubblesFromCanvas,
 } from "@/lib/bubbleDetector";
+import type { PanelBox } from "@/lib/panelDetector";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
   getComicRatingById,
@@ -108,7 +110,11 @@ export function ComicBookReader({
   const [userNote, setUserNote] = useState("");
   const [ratingSavedFeedback, setRatingSavedFeedback] = useState(false);
 
-  // Estado do Modo Balões (Bubble Zoom por ordem de leitura) + Duplo Toque no Balão
+  // Estado dos Modos Quadros (Smart Panel) e Balões (Bubble Zoom Pop-Out)
+  const [panels, setPanels] = useState<PanelBox[]>([
+    { x: 0, y: 0, w: 1, h: 1, index: 0 },
+  ]);
+  const [panelIndex, setPanelIndex] = useState(0);
   const [bubbles, setBubbles] = useState<BubbleBox[]>([]);
   const [bubbleIndex, setBubbleIndex] = useState(0);
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
@@ -124,8 +130,10 @@ export function ComicBookReader({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const bubbleCacheRef = useRef<Map<number, BubbleBox[]>>(new Map());
-  const pendingLastBubbleRef = useRef(false);
+  const detectionCacheRef = useRef<
+    Map<number, { bubbles: BubbleBox[]; panels: PanelBox[] }>
+  >(new Map());
+  const pendingLastStepRef = useRef(false);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null
   );
@@ -181,7 +189,9 @@ export function ComicBookReader({
       renderingPagesRef.current.clear();
       scrollRenderedRef.current.clear();
       scrollRenderingRef.current.clear();
-      bubbleCacheRef.current.clear();
+      detectionCacheRef.current.clear();
+      setPanels([{ x: 0, y: 0, w: 1, h: 1, index: 0 }]);
+      setPanelIndex(0);
       setBubbles([]);
       setBubbleIndex(0);
       setBubbleFullPageView(false);
@@ -691,14 +701,16 @@ export function ComicBookReader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, numPages, zoomMode, readerMode, drawPageToTargetCanvas]);
 
-  // Renderizar página em alta definição + detectar BALÕES DE FALA em ordem de leitura
+  // Renderizar página em alta definição + detectar QUADROS e BALÕES em ordem de leitura
+  const isGuidedMode = readerMode === "panel" || readerMode === "bubble";
+
   useEffect(() => {
     if (
       loading ||
       error ||
       numPages === 0 ||
       zoomMode ||
-      readerMode !== "panel" ||
+      !isGuidedMode ||
       !panelCanvasRef.current
     ) {
       return;
@@ -708,11 +720,10 @@ export function ComicBookReader({
     setPanelRendering(true);
     setBubbleFocus(null);
 
-    async function renderAndDetectBubbles() {
+    async function renderAndDetect() {
       const canvas = panelCanvasRef.current;
       if (!canvas) return;
 
-      // Renderizar em alta definição para que o texto dos balões fique super nítido no zoom
       const highResTargetWidth = Math.min(
         Math.max(viewport.width * 2.5, 1300),
         1800
@@ -724,26 +735,29 @@ export function ComicBookReader({
       );
       if (cancelled || !ok) return;
 
-      let detected = bubbleCacheRef.current.get(currentPage);
-      if (!detected) {
-        const res = detectSpeechBubblesFromCanvas(canvas, {
+      let cached = detectionCacheRef.current.get(currentPage);
+      if (!cached) {
+        cached = detectSpeechBubblesFromCanvas(canvas, {
           isCoverPage: currentPage === 1,
         });
-        detected = res.bubbles;
-        bubbleCacheRef.current.set(currentPage, detected);
+        detectionCacheRef.current.set(currentPage, cached);
       }
 
-      setBubbles(detected);
-      if (pendingLastBubbleRef.current) {
-        setBubbleIndex(Math.max(0, detected.length - 1));
-        pendingLastBubbleRef.current = false;
+      setPanels(cached.panels);
+      setBubbles(cached.bubbles);
+
+      if (pendingLastStepRef.current) {
+        setPanelIndex(Math.max(0, cached.panels.length - 1));
+        setBubbleIndex(Math.max(0, cached.bubbles.length - 1));
+        pendingLastStepRef.current = false;
       } else {
+        setPanelIndex(0);
         setBubbleIndex(0);
       }
       setPanelRendering(false);
     }
 
-    renderAndDetectBubbles();
+    renderAndDetect();
 
     return () => {
       cancelled = true;
@@ -753,7 +767,7 @@ export function ComicBookReader({
     error,
     numPages,
     zoomMode,
-    readerMode,
+    isGuidedMode,
     currentPage,
     viewport.width,
     drawPageToTargetCanvas,
@@ -875,10 +889,24 @@ export function ComicBookReader({
         setBubbleFullPageView(false);
         return;
       }
+      if (panelIndex < panels.length - 1) {
+        setPanelIndex((i) => i + 1);
+      } else if (currentPage < numPages) {
+        pendingLastStepRef.current = false;
+        setCurrentPage((p) => Math.min(numPages, p + 1));
+      }
+      return;
+    }
+
+    if (readerMode === "bubble" && !zoomMode) {
+      if (bubbleFullPageView) {
+        setBubbleFullPageView(false);
+        return;
+      }
       if (bubbles.length > 0 && bubbleIndex < bubbles.length - 1) {
         setBubbleIndex((i) => i + 1);
       } else if (currentPage < numPages) {
-        pendingLastBubbleRef.current = false;
+        pendingLastStepRef.current = false;
         setCurrentPage((p) => Math.min(numPages, p + 1));
       }
       return;
@@ -896,7 +924,17 @@ export function ComicBookReader({
     } else {
       flipBookRef.current?.flipNext("bottom");
     }
-  }, [zoomMode, readerMode, numPages, currentPage, bubbleFullPageView, bubbleIndex, bubbles.length]);
+  }, [
+    zoomMode,
+    readerMode,
+    numPages,
+    currentPage,
+    bubbleFullPageView,
+    panelIndex,
+    panels.length,
+    bubbleIndex,
+    bubbles.length,
+  ]);
 
   const goPrev = useCallback(() => {
     setBubbleFocus(null);
@@ -905,10 +943,24 @@ export function ComicBookReader({
         setBubbleFullPageView(false);
         return;
       }
+      if (panelIndex > 0) {
+        setPanelIndex((i) => i - 1);
+      } else if (currentPage > 1) {
+        pendingLastStepRef.current = true;
+        setCurrentPage((p) => Math.max(1, p - 1));
+      }
+      return;
+    }
+
+    if (readerMode === "bubble" && !zoomMode) {
+      if (bubbleFullPageView) {
+        setBubbleFullPageView(false);
+        return;
+      }
       if (bubbles.length > 0 && bubbleIndex > 0) {
         setBubbleIndex((i) => i - 1);
       } else if (currentPage > 1) {
-        pendingLastBubbleRef.current = true;
+        pendingLastStepRef.current = true;
         setCurrentPage((p) => Math.max(1, p - 1));
       }
       return;
@@ -926,12 +978,20 @@ export function ComicBookReader({
     } else {
       flipBookRef.current?.flipPrev("bottom");
     }
-  }, [zoomMode, readerMode, currentPage, bubbleFullPageView, bubbleIndex, bubbles.length]);
+  }, [
+    zoomMode,
+    readerMode,
+    currentPage,
+    bubbleFullPageView,
+    panelIndex,
+    bubbleIndex,
+    bubbles.length,
+  ]);
 
   const jumpToPage = useCallback(
     (targetPage: number) => {
       const clamped = Math.max(1, Math.min(numPages, targetPage));
-      pendingLastBubbleRef.current = false;
+      pendingLastStepRef.current = false;
       setBubbleFocus(null);
       setCurrentPage(clamped);
       if (!zoomMode && readerMode === "book" && flipBookRef.current) {
@@ -1010,11 +1070,13 @@ export function ComicBookReader({
     !error &&
     numPages > 0 &&
     currentPage >= numPages &&
-    (readerMode !== "panel" ||
-      bubbles.length === 0 ||
-      bubbleIndex >= bubbles.length - 1);
+    (readerMode === "panel"
+      ? panelIndex >= panels.length - 1
+      : readerMode === "bubble"
+        ? bubbles.length === 0 || bubbleIndex >= bubbles.length - 1
+        : true);
 
-  // Cálculo da câmera animada para o Modo Balões (Bubble Zoom)
+  // Dimensões do palco para Modo Quadros e Modo Balões
   const panelStageSize = (() => {
     const availW = Math.max(240, viewport.width - 16);
     const availH = Math.max(
@@ -1030,15 +1092,24 @@ export function ComicBookReader({
     return { w: Math.floor(w), h: Math.floor(h) };
   })();
 
+  const activePanel: PanelBox =
+    panels[Math.min(panelIndex, Math.max(0, panels.length - 1))] || {
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      index: 0,
+    };
+
   const activeBubble: BubbleBox | null =
     bubbles.length > 0
       ? bubbles[Math.min(bubbleIndex, bubbles.length - 1)]
       : null;
 
-  // Recortar o balão ativo em alta definição do canvas da página para o Pop-Out flutuante
+  // Recortar o balão ativo em alta definição para o Pop-Out flutuante (Modo Balões)
   useEffect(() => {
     if (
-      readerMode !== "panel" ||
+      readerMode !== "bubble" ||
       zoomMode ||
       bubbleFullPageView ||
       panelRendering ||
@@ -1074,16 +1145,17 @@ export function ComicBookReader({
     ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
   }, [readerMode, zoomMode, bubbleFullPageView, panelRendering, activeBubble, currentPage]);
 
-  // Posição e tamanho do Pop-Out do balão (página no fundo fica 100% tamanho normal!)
+  // Posição e tamanho do Pop-Out do balão (Modo Balões: página no fundo fica 100% normal!)
   const popoutGeometry = (() => {
-    if (!activeBubble || bubbleFullPageView) return null;
+    if (readerMode !== "bubble" || !activeBubble || bubbleFullPageView) {
+      return null;
+    }
 
     const stageW = panelStageSize.w;
     const stageH = panelStageSize.h;
     const rawW = activeBubble.w * stageW;
     const rawH = activeBubble.h * stageH;
 
-    // Ampliar o balão ~2.0x a 2.5x, limitado a 88% da largura e 48% da altura da página
     const maxW = stageW * 0.88;
     const maxH = stageH * 0.48;
     const targetScale = Math.max(
@@ -1094,7 +1166,6 @@ export function ComicBookReader({
     const outW = Math.min(maxW, Math.round(rawW * targetScale));
     const outH = Math.min(maxH, Math.round(rawH * targetScale));
 
-    // Centralizar sobre a posição original do balão, travando dentro das bordas da página
     const centerX = (activeBubble.x + activeBubble.w / 2) * stageW;
     const centerY = (activeBubble.y + activeBubble.h / 2) * stageH;
 
@@ -1112,14 +1183,39 @@ export function ComicBookReader({
   })();
 
   const panelCameraTransform = (() => {
+    if (bubbleFullPageView) {
+      return "translate3d(0px, 0px, 0px) scale(1)";
+    }
+
     if (bubbleFocus) {
       const s = 2.6;
       const dx = (0.5 - bubbleFocus.x) * panelStageSize.w * s;
       const dy = (0.5 - bubbleFocus.y) * panelStageSize.h * s;
       return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s})`;
     }
-    // No Modo Balões Pop-Out, a página no fundo permanece sempre em tamanho normal (scale 1)!
-    return "translate3d(0px, 0px, 0px) scale(1)";
+
+    // Modo Balões: página no fundo fica sempre em tamanho normal (100%)
+    if (readerMode === "bubble") {
+      return "translate3d(0px, 0px, 0px) scale(1)";
+    }
+
+    // Modo Quadros: câmera faz zoom suave quadro por quadro
+    const availW = Math.max(240, viewport.width - 16);
+    const availH = Math.max(280, viewport.height - 84);
+    const panelPixelW = activePanel.w * panelStageSize.w;
+    const panelPixelH = activePanel.h * panelStageSize.h;
+
+    const scaleX = availW / Math.max(panelPixelW, 20);
+    const scaleY = availH / Math.max(panelPixelH, 20);
+    const s = Math.max(1, Math.min(scaleX, scaleY, 3.0));
+
+    const centerX = activePanel.x + activePanel.w / 2;
+    const centerY = activePanel.y + activePanel.h / 2;
+
+    const dx = (0.5 - centerX) * panelStageSize.w * s;
+    const dy = (0.5 - centerY) * panelStageSize.h * s;
+
+    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(3)})`;
   })();
 
   const handlePanelPointerAction = (
@@ -1130,7 +1226,6 @@ export function ComicBookReader({
     const now = Date.now();
     const relX = (clientX - rect.left) / Math.max(rect.width, 1);
 
-    // Duplo toque -> zoom extra manual no ponto tocado
     if (
       lastTapRef.current &&
       now - lastTapRef.current.time < 300 &&
@@ -1140,7 +1235,10 @@ export function ComicBookReader({
       if (bubbleFocus) {
         setBubbleFocus(null);
       } else {
-        const base = activeBubble || { x: 0, y: 0, w: 1, h: 1 };
+        const base =
+          readerMode === "panel"
+            ? activePanel
+            : { x: 0, y: 0, w: 1, h: 1 };
         const nx = Math.max(0.08, Math.min(0.92, base.x + base.w * relX));
         const relY = (clientY - rect.top) / Math.max(rect.height, 1);
         const ny = Math.max(0.08, Math.min(0.92, base.y + base.h * relY));
@@ -1224,11 +1322,11 @@ export function ComicBookReader({
             <span>{userScore !== null ? `${userScore}/10` : "Nota"}</span>
           </button>
 
-          {/* Seletor de modo: Livro 3D | Quadros (Balões) | Contínuo */}
+          {/* Seletor com todos os 4 modos: Livro | Quadros | Balões | Scroll */}
           <div className="inline-flex items-center p-0.5 rounded-full bg-zinc-900/95 border border-zinc-700/70">
             <button
               onClick={() => selectReaderMode("book")}
-              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+              className={`flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
                 readerMode === "book" && !zoomMode
                   ? "bg-red-600 text-white shadow"
                   : "text-zinc-300 hover:text-white"
@@ -1240,19 +1338,31 @@ export function ComicBookReader({
             </button>
             <button
               onClick={() => selectReaderMode("panel")}
-              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+              className={`flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
                 readerMode === "panel" && !zoomMode
                   ? "bg-red-600 text-white shadow"
                   : "text-zinc-300 hover:text-white"
               }`}
-              title="Modo Balões — zoom automático em cada balão de fala na ordem de leitura"
+              title="Modo Quadros — zoom automático quadro a quadro"
+            >
+              <Focus className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Quadros</span>
+            </button>
+            <button
+              onClick={() => selectReaderMode("bubble")}
+              className={`flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+                readerMode === "bubble" && !zoomMode
+                  ? "bg-red-600 text-white shadow"
+                  : "text-zinc-300 hover:text-white"
+              }`}
+              title="Modo Balões — página fixa e apenas o balão salta ampliado"
             >
               <MessageSquareText className="w-3.5 h-3.5" />
               <span>Balões</span>
             </button>
             <button
               onClick={() => selectReaderMode("scroll")}
-              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+              className={`flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
                 readerMode === "scroll" && !zoomMode
                   ? "bg-red-600 text-white shadow"
                   : "text-zinc-300 hover:text-white"
@@ -1260,7 +1370,7 @@ export function ComicBookReader({
               title="Modo Contínuo (Scroll)"
             >
               <ScrollText className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Scroll</span>
+              <span className="hidden md:inline">Scroll</span>
             </button>
           </div>
 
@@ -1359,8 +1469,8 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* MODO 2: Balões (Bubble Zoom automático por ordem de leitura) */}
-        {!loading && !error && !zoomMode && readerMode === "panel" && (
+        {/* MODOS 2 & 3: Quadros (Smart Panel) e Balões (Bubble Zoom Pop-Out) */}
+        {!loading && !error && !zoomMode && isGuidedMode && (
           <div
             className="relative w-full h-full flex items-center justify-center overflow-hidden bg-black touch-none"
             onTouchStart={(e) => {
@@ -1406,52 +1516,63 @@ export function ComicBookReader({
                 className="w-full h-full block object-contain rounded-sm shadow-2xl"
               />
 
-              {/* Pop-Out flutuante APENAS do balão ativo sobre a página em tamanho normal! */}
-              {!bubbleFullPageView && !bubbleFocus && !panelRendering && popoutGeometry && (
-                <div
-                  key={`${currentPage}-${bubbleIndex}`}
-                  style={{
-                    left: `${popoutGeometry.left}px`,
-                    top: `${popoutGeometry.top}px`,
-                    width: `${popoutGeometry.width}px`,
-                    height: `${popoutGeometry.height}px`,
-                  }}
-                  className="hq-bubble-popout pointer-events-none absolute z-20 rounded-xl overflow-hidden bg-white"
-                >
-                  <canvas
-                    ref={popoutCanvasRef}
-                    className="w-full h-full block object-contain"
-                  />
-                </div>
-              )}
-
-              {/* Sobreposição interativa na visão "Página inteira" com todos os balões numerados */}
-              {bubbleFullPageView &&
-                bubbles.map((box, idx) => (
-                  <button
-                    key={idx}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setBubbleIndex(idx);
-                      setBubbleFullPageView(false);
-                    }}
+              {/* Modo Balões: Pop-Out flutuante APENAS do balão ativo sobre a página em tamanho normal */}
+              {readerMode === "bubble" &&
+                !bubbleFullPageView &&
+                !bubbleFocus &&
+                !panelRendering &&
+                popoutGeometry && (
+                  <div
+                    key={`${currentPage}-${bubbleIndex}`}
                     style={{
-                      left: `${box.x * 100}%`,
-                      top: `${box.y * 100}%`,
-                      width: `${box.w * 100}%`,
-                      height: `${box.h * 100}%`,
+                      left: `${popoutGeometry.left}px`,
+                      top: `${popoutGeometry.top}px`,
+                      width: `${popoutGeometry.width}px`,
+                      height: `${popoutGeometry.height}px`,
                     }}
-                    className={`absolute border-2 rounded-md transition flex items-start justify-start p-0.5 ${
-                      idx === bubbleIndex
-                        ? "border-red-500 bg-red-500/20"
-                        : "border-amber-400/85 bg-amber-400/15 hover:bg-amber-400/30"
-                    }`}
+                    className="hq-bubble-popout pointer-events-none absolute z-20 rounded-xl overflow-hidden bg-white"
                   >
-                    <span className="px-1.5 py-0.2 rounded bg-red-600 text-white text-[10px] font-extrabold shadow">
-                      {idx + 1}
-                    </span>
-                  </button>
-                ))}
+                    <canvas
+                      ref={popoutCanvasRef}
+                      className="w-full h-full block object-contain"
+                    />
+                  </div>
+                )}
+
+              {/* Sobreposição interativa na visão "Página inteira" (Quadros ou Balões numerados) */}
+              {bubbleFullPageView &&
+                (readerMode === "panel" ? panels : bubbles).map((box, idx) => {
+                  const isActive =
+                    readerMode === "panel"
+                      ? idx === panelIndex
+                      : idx === bubbleIndex;
+                  return (
+                    <button
+                      key={idx}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (readerMode === "panel") setPanelIndex(idx);
+                        else setBubbleIndex(idx);
+                        setBubbleFullPageView(false);
+                      }}
+                      style={{
+                        left: `${box.x * 100}%`,
+                        top: `${box.y * 100}%`,
+                        width: `${box.w * 100}%`,
+                        height: `${box.h * 100}%`,
+                      }}
+                      className={`absolute border-2 rounded-md transition flex items-start justify-start p-0.5 ${
+                        isActive
+                          ? "border-red-500 bg-red-500/20"
+                          : "border-amber-400/85 bg-amber-400/15 hover:bg-amber-400/30"
+                      }`}
+                    >
+                      <span className="px-1.5 py-0.2 rounded bg-red-600 text-white text-[10px] font-extrabold shadow">
+                        {idx + 1}
+                      </span>
+                    </button>
+                  );
+                })}
             </div>
 
             {panelRendering && (
@@ -1460,21 +1581,25 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Indicador flutuante de Balão atual + botão Página Inteira */}
+            {/* Indicador flutuante + botão Página Inteira */}
             <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2">
               <span className="px-3 py-1 rounded-full bg-black/80 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-zinc-200">
                 {bubbleFocus
                   ? "Zoom manual • toque para voltar"
-                  : bubbleFullPageView
-                    ? bubbles.length > 0
-                      ? `Toque em um balão (1–${bubbles.length})`
-                      : "Nenhum balão nesta página"
-                    : bubbles.length > 0
-                      ? `Balão ${bubbleIndex + 1} de ${bubbles.length} • Pág. ${currentPage}`
-                      : `Página inteira • Pág. ${currentPage}`}
+                  : readerMode === "panel"
+                    ? bubbleFullPageView
+                      ? `Toque em um quadro (1–${panels.length})`
+                      : `Quadro ${panelIndex + 1} de ${panels.length} • Pág. ${currentPage}`
+                    : bubbleFullPageView
+                      ? bubbles.length > 0
+                        ? `Toque em um balão (1–${bubbles.length})`
+                        : "Nenhum balão nesta página"
+                      : bubbles.length > 0
+                        ? `Balão ${bubbleIndex + 1} de ${bubbles.length} • Pág. ${currentPage}`
+                        : `Página inteira • Pág. ${currentPage}`}
               </span>
 
-              {bubbles.length > 0 && (
+              {(readerMode === "panel" || bubbles.length > 0) && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -1486,10 +1611,16 @@ export function ComicBookReader({
                       ? "bg-red-600 border-red-500 text-white"
                       : "bg-black/80 border-white/15 text-zinc-200"
                   }`}
-                  title="Ver página inteira com balões numerados"
+                  title="Ver página inteira com numeração"
                 >
                   <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>{bubbleFullPageView ? "Voltar ao balão" : "Página inteira"}</span>
+                  <span>
+                    {bubbleFullPageView
+                      ? readerMode === "panel"
+                        ? "Voltar ao quadro"
+                        : "Voltar ao balão"
+                      : "Página inteira"}
+                  </span>
                 </button>
               )}
             </div>
@@ -1770,10 +1901,12 @@ export function ComicBookReader({
                   {readerMode === "book"
                     ? "Arraste o canto ou toque nas bordas"
                     : readerMode === "panel"
-                      ? bubbles.length > 0
-                        ? `Balão ${bubbleIndex + 1}/${bubbles.length} • Toque nas laterais ou deslize`
-                        : "Página sem balões • Toque para avançar"
-                      : "Role para baixo • Toque para ocultar"}
+                      ? `Quadro ${panelIndex + 1}/${panels.length} • Toque nas laterais ou deslize`
+                      : readerMode === "bubble"
+                        ? bubbles.length > 0
+                          ? `Balão ${bubbleIndex + 1}/${bubbles.length} • Toque nas laterais ou deslize`
+                          : "Página sem balões • Toque para avançar"
+                        : "Role para baixo • Toque para ocultar"}
                 </span>
                 <button
                   onClick={() => setShowHud(false)}
