@@ -135,6 +135,9 @@ export function ComicBookReader({
   }>({ done: 0, total: 0 });
   const [crispTextMode, setCrispTextMode] = useState(true);
   const [panelBubbleOverlay, setPanelBubbleOverlay] = useState(false);
+  const [panelTappedBubble, setPanelTappedBubble] = useState<BubbleBox | null>(
+    null
+  );
   const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
@@ -148,6 +151,7 @@ export function ComicBookReader({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const panelTappedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectionCacheRef = useRef<
     Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
@@ -1442,6 +1446,57 @@ export function ComicBookReader({
       ? bubbles[Math.min(bubbleIndex, bubbles.length - 1)]
       : null;
 
+  // Modo Quadros: limpar balão ampliado ao trocar de quadro, página ou modo
+  useEffect(() => {
+    setPanelTappedBubble(null);
+  }, [currentPage, panelIndex, readerMode, bubbleFullPageView]);
+
+  // Recortar em alta definição o balão clicado no Modo Quadros (quando exibindo imagem original)
+  const showCrispPanelTapped = Boolean(
+    panelTappedBubble?.text && crispTextMode
+  );
+
+  useEffect(() => {
+    if (
+      readerMode !== "panel" ||
+      !panelTappedBubble ||
+      showCrispPanelTapped ||
+      !panelCanvasRef.current ||
+      !panelTappedCanvasRef.current
+    ) {
+      return;
+    }
+
+    const src = panelCanvasRef.current;
+    const dst = panelTappedCanvasRef.current;
+    if (src.width < 10 || src.height < 10) return;
+
+    const padX = Math.max(0.012, panelTappedBubble.w * 0.08);
+    const padY = Math.max(0.008, panelTappedBubble.h * 0.08);
+    const rx = Math.max(0, panelTappedBubble.x - padX);
+    const ry = Math.max(0, panelTappedBubble.y - padY);
+    const rw = Math.min(1 - rx, panelTappedBubble.w + padX * 2);
+    const rh = Math.min(1 - ry, panelTappedBubble.h + padY * 2);
+
+    const sx = Math.max(0, Math.floor(rx * src.width));
+    const sy = Math.max(0, Math.floor(ry * src.height));
+    const sw = Math.max(16, Math.min(src.width - sx, Math.ceil(rw * src.width)));
+    const sh = Math.max(
+      16,
+      Math.min(src.height - sy, Math.ceil(rh * src.height))
+    );
+
+    dst.width = sw;
+    dst.height = sh;
+    const ctx = dst.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, sw, sh);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+  }, [readerMode, panelTappedBubble, showCrispPanelTapped, currentPage]);
+
   // Recortar o balão ativo em alta definição para o Pop-Out flutuante (quando exibindo imagem original)
   const showCrispAiBubble = Boolean(
     readerMode === "bubble" && activeBubble?.text && crispTextMode
@@ -1982,16 +2037,14 @@ export function ComicBookReader({
                   </div>
                 ))}
 
-              {/* Modo Quadros + Balões IA / Tradução PT: sobrepõe balões nítidos/traduzidos dentro do quadro em zoom */}
+              {/* Modo Quadros: balões clicáveis dentro do quadro em zoom (toque para ampliar com ou sem IA!) */}
               {readerMode === "panel" &&
                 !bubbleFullPageView &&
                 !panelRendering &&
                 !aiAnalyzing &&
-                (panelBubbleOverlay || translateToPt) &&
                 bubbles.length > 0 &&
                 bubbles
                   .filter((b) => {
-                    if (!b.text) return false;
                     const cx = b.x + b.w / 2;
                     const cy = b.y + b.h / 2;
                     const pad = 0.025;
@@ -2002,30 +2055,62 @@ export function ComicBookReader({
                       cy <= activePanel.y + activePanel.h + pad
                     );
                   })
-                  .map((b, idx) => (
-                    <div
-                      key={`panel-ai-b-${currentPage}-${panelIndex}-${idx}-${translateToPt}`}
-                      style={{
-                        left: `${Math.max(0.5, b.x * 100)}%`,
-                        top: `${Math.max(0.5, b.y * 100)}%`,
-                        width: `${Math.min(96, Math.max(b.w * 100, 14))}%`,
-                        minHeight: `${b.h * 100}%`,
-                      }}
-                      className={`pointer-events-none absolute z-20 flex items-center justify-center px-1.5 py-1 text-center leading-[1.15] tracking-tight shadow-md ${
-                        b.kind === "narration"
-                          ? "rounded-sm bg-amber-100/95 text-zinc-950 border border-zinc-950 font-semibold"
-                          : b.kind === "thought"
-                            ? "rounded-2xl bg-white/95 text-zinc-950 border border-dashed border-zinc-800 italic font-medium"
-                            : b.kind === "shout"
-                              ? "rounded-xl bg-white/95 text-zinc-950 border-2 border-red-600 font-black uppercase"
-                              : "rounded-xl bg-white/95 text-zinc-950 border border-zinc-900 font-bold uppercase"
-                      }`}
-                    >
-                      <span className="block text-[7px] sm:text-[8.5px] break-words">
-                        {b.text}
-                      </span>
-                    </div>
-                  ))}
+                  .map((b, idx) => {
+                    const showInlineAi = Boolean(
+                      (panelBubbleOverlay || translateToPt) && b.text
+                    );
+                    const isSelected = panelTappedBubble?.index === b.index;
+                    return (
+                      <button
+                        type="button"
+                        key={`panel-hit-b-${currentPage}-${panelIndex}-${idx}-${translateToPt}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPanelTappedBubble((prev) =>
+                            prev?.index === b.index ? null : b
+                          );
+                        }}
+                        style={{
+                          left: `${Math.max(0.5, b.x * 100)}%`,
+                          top: `${Math.max(0.5, b.y * 100)}%`,
+                          width: `${Math.min(
+                            96,
+                            Math.max(b.w * 100, showInlineAi ? 14 : 6)
+                          )}%`,
+                          minHeight: `${b.h * 100}%`,
+                        }}
+                        aria-label={
+                          b.text
+                            ? `Ampliar balão: ${b.text.slice(0, 40)}`
+                            : `Ampliar balão ${idx + 1}`
+                        }
+                        title="Clique para dar zoom neste balão"
+                        className={
+                          showInlineAi
+                            ? `absolute z-20 flex items-center justify-center px-1.5 py-1 text-center leading-[1.15] tracking-tight shadow-md cursor-pointer transition active:scale-95 ${
+                                b.kind === "narration"
+                                  ? "rounded-sm bg-amber-100/95 text-zinc-950 border border-zinc-950 font-semibold"
+                                  : b.kind === "thought"
+                                    ? "rounded-2xl bg-white/95 text-zinc-950 border border-dashed border-zinc-800 italic font-medium"
+                                    : b.kind === "shout"
+                                      ? "rounded-xl bg-white/95 text-zinc-950 border-2 border-red-600 font-black uppercase"
+                                      : "rounded-xl bg-white/95 text-zinc-950 border border-zinc-900 font-bold uppercase"
+                              }`
+                            : `absolute z-20 rounded-xl cursor-pointer transition ${
+                                isSelected
+                                  ? "bg-amber-400/20 border-2 border-amber-400"
+                                  : "bg-transparent hover:bg-amber-400/15 hover:border hover:border-amber-400/60"
+                              }`
+                        }
+                      >
+                        {showInlineAi && (
+                          <span className="block text-[7px] sm:text-[8.5px] break-words">
+                            {b.text}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
 
               {/* Sobreposição interativa na visão "Página inteira" (Quadros ou Balões numerados) */}
               {bubbleFullPageView &&
@@ -2066,6 +2151,72 @@ export function ComicBookReader({
             {panelRendering && (
               <div className="fixed inset-0 z-20 flex items-center justify-center pointer-events-none">
                 <Loader2 className="w-8 h-8 text-red-500 animate-spin" />
+              </div>
+            )}
+
+            {/* Pop-Out de Zoom ao clicar em um balão no Modo Quadros (funciona com IA ou imagem original!) */}
+            {readerMode === "panel" && panelTappedBubble && (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPanelTappedBubble(null);
+                }}
+                className="fixed inset-0 z-35 flex flex-col items-center justify-center gap-3 bg-black/50 backdrop-blur-[2px] px-4"
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="hq-bubble-popout max-w-[90vw] sm:max-w-md w-auto flex flex-col items-center"
+                >
+                  {showCrispPanelTapped ? (
+                    <div
+                      className={`px-4 py-3 text-center leading-snug tracking-tight max-h-[55dvh] overflow-y-auto shadow-2xl ${
+                        panelTappedBubble.kind === "narration"
+                          ? "rounded-md bg-amber-100 text-zinc-950 border-2 border-zinc-950 font-semibold"
+                          : panelTappedBubble.kind === "thought"
+                            ? "rounded-3xl bg-white text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
+                            : panelTappedBubble.kind === "shout"
+                              ? "rounded-2xl bg-white text-zinc-950 border-[3px] border-red-600 font-black uppercase"
+                              : "rounded-[24px] bg-white text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
+                      }`}
+                    >
+                      <span className="block text-sm sm:text-base break-words">
+                        {panelTappedBubble.text}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl overflow-hidden bg-white shadow-2xl border-2 border-white/80 p-1">
+                      <canvas
+                        ref={panelTappedCanvasRef}
+                        className="max-w-[85vw] sm:max-w-md max-h-[50dvh] w-auto h-auto object-contain rounded-xl block"
+                      />
+                    </div>
+                  )}
+
+                  <div className="mt-2.5 flex items-center gap-2">
+                    {panelTappedBubble.text && (
+                      <button
+                        type="button"
+                        onClick={() => setCrispTextMode((v) => !v)}
+                        className={`flex items-center gap-1 px-3 py-1 rounded-full border text-xs font-semibold shadow transition active:scale-95 ${
+                          crispTextMode
+                            ? "bg-amber-500 border-amber-400 text-zinc-950"
+                            : "bg-zinc-900/95 border-zinc-700 text-zinc-100"
+                        }`}
+                      >
+                        <Type className="w-3.5 h-3.5" />
+                        <span>{crispTextMode ? "Texto IA" : "Original"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPanelTappedBubble(null)}
+                      className="flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-900/95 border border-zinc-700 text-xs font-semibold text-zinc-200 shadow active:scale-95"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Fechar</span>
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
