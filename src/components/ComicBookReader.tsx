@@ -1137,12 +1137,34 @@ export function ComicBookReader({
 
     dst.width = sw;
     dst.height = sh;
-    const ctx = dst.getContext("2d", { alpha: false });
+    const ctx = dst.getContext("2d", { alpha: true });
     if (!ctx) return;
 
+    ctx.clearRect(0, 0, sw, sh);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    // Aplicar a máscara exata da silhueta do balão (remove 100% da arte atrás nos cantos!)
+    if (activeBubble.mask) {
+      const { width: mw, height: mh, alpha } = activeBubble.mask;
+      const maskCanvas = document.createElement("canvas");
+      maskCanvas.width = mw;
+      maskCanvas.height = mh;
+      const mCtx = maskCanvas.getContext("2d");
+      if (mCtx) {
+        const imgData = mCtx.createImageData(mw, mh);
+        const pixels = imgData.data;
+        for (let i = 0; i < alpha.length; i++) {
+          pixels[i * 4 + 3] = alpha[i];
+        }
+        mCtx.putImageData(imgData, 0, 0);
+
+        ctx.globalCompositeOperation = "destination-in";
+        ctx.drawImage(maskCanvas, 0, 0, mw, mh, 0, 0, sw, sh);
+        ctx.globalCompositeOperation = "source-over";
+      }
+    }
   }, [readerMode, zoomMode, bubbleFullPageView, panelRendering, activeBubble, currentPage]);
 
   // Posição e tamanho do Pop-Out do balão (Modo Balões: página no fundo fica 100% normal!)
@@ -1530,7 +1552,7 @@ export function ComicBookReader({
                       width: `${popoutGeometry.width}px`,
                       height: `${popoutGeometry.height}px`,
                     }}
-                    className="hq-bubble-popout pointer-events-none absolute z-20 rounded-xl overflow-hidden bg-white"
+                    className="hq-bubble-popout pointer-events-none absolute z-20"
                   >
                     <canvas
                       ref={popoutCanvasRef}

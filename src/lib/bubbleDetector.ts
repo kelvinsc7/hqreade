@@ -1,5 +1,12 @@
 import { detectPanelsFromRgba, PanelBox } from "@/lib/panelDetector";
 
+export interface BubbleMask {
+  width: number;
+  height: number;
+  /** 255 = dentro do balão (+ borda preta), 0 = fora (transparente) */
+  alpha: Uint8Array;
+}
+
 export interface BubbleBox {
   /** Coordenadas normalizadas (0..1) relativas à imagem da página */
   x: number;
@@ -8,9 +15,12 @@ export interface BubbleBox {
   h: number;
   index: number;
   panelIndex: number;
+  /** Máscara exata da silhueta do balão para recorte sem fundo atrás */
+  mask?: BubbleMask;
 }
 
 interface CandidateBox {
+  cid: number;
   x0: number;
   y0: number;
   x1: number;
@@ -236,7 +246,7 @@ export function detectSpeechBubblesFromRgba(
       if (textLikeRows < 4) continue;
       if (totalTextTransitions < 24) continue;
 
-      candidates.push({ x0, y0, x1, y1, brightCount: count });
+      candidates.push({ cid, x0, y0, x1, y1, brightCount: count });
     }
   }
 
@@ -259,17 +269,106 @@ export function detectSpeechBubblesFromRgba(
     return true;
   });
 
-  // Converter para coordenadas normalizadas (0..1) com leve margem de respiro (1.8%)
-  const padNormX = 0.018;
-  const padNormY = 0.014;
+  // Construir máscara exata da silhueta de cada balão (preenchendo buracos das letras + 2px de borda preta)
+  const buildSilhouetteMask = (c: CandidateBox): {
+    mx0: number;
+    my0: number;
+    mw: number;
+    mh: number;
+    mask: BubbleMask;
+  } => {
+    const pad = 3;
+    const mx0 = Math.max(0, c.x0 - pad);
+    const my0 = Math.max(0, c.y0 - pad);
+    const mx1 = Math.min(width - 1, c.x1 + pad);
+    const my1 = Math.min(height - 1, c.y1 + pad);
+    const mw = mx1 - mx0 + 1;
+    const mh = my1 - my0 + 1;
+    const size = mw * mh;
+
+    const base = new Uint8Array(size);
+    for (let ly = 0; ly < mh; ly++) {
+      const gy = my0 + ly;
+      for (let lx = 0; lx < mw; lx++) {
+        const gx = mx0 + lx;
+        if (compId[gy * width + gx] === c.cid) {
+          base[ly * mw + lx] = 1;
+        }
+      }
+    }
+
+    // Flood-fill a partir da borda externa do recorte para achar tudo que é EXTERIOR ao balão
+    const exterior = new Uint8Array(size);
+    const q = new Int32Array(size);
+    let qh = 0;
+    let qt = 0;
+
+    const enqueueIfZero = (idx: number) => {
+      if (base[idx] === 0 && exterior[idx] === 0) {
+        exterior[idx] = 1;
+        q[qt++] = idx;
+      }
+    };
+
+    for (let lx = 0; lx < mw; lx++) {
+      enqueueIfZero(lx);
+      enqueueIfZero((mh - 1) * mw + lx);
+    }
+    for (let ly = 0; ly < mh; ly++) {
+      enqueueIfZero(ly * mw);
+      enqueueIfZero(ly * mw + (mw - 1));
+    }
+
+    while (qh < qt) {
+      const idx = q[qh++];
+      const lx = idx % mw;
+      const ly = (idx - lx) / mw;
+      if (lx > 0) enqueueIfZero(idx - 1);
+      if (lx < mw - 1) enqueueIfZero(idx + 1);
+      if (ly > 0) enqueueIfZero(idx - mw);
+      if (ly < mh - 1) enqueueIfZero(idx + mw);
+    }
+
+    // Tudo que NÃO é exterior faz parte do interior sólido do balão (inclui todas as letras!)
+    const solid = new Uint8Array(size);
+    for (let i = 0; i < size; i++) {
+      if (exterior[i] === 0) solid[i] = 1;
+    }
+
+    // Dilatar 2px para preservar o contorno preto nítido do balão (sem vazar arte externa)
+    const dilated = new Uint8Array(size);
+    for (let ly = 0; ly < mh; ly++) {
+      for (let lx = 0; lx < mw; lx++) {
+        if (!solid[ly * mw + lx]) continue;
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = ly + dy;
+          if (ny < 0 || ny >= mh) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = lx + dx;
+            if (nx < 0 || nx >= mw) continue;
+            if (dx * dx + dy * dy <= 5) {
+              dilated[ny * mw + nx] = 255;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      mx0,
+      my0,
+      mw,
+      mh,
+      mask: { width: mw, height: mh, alpha: dilated },
+    };
+  };
 
   const rawBubbles = deduped.map((c) => {
-    const x = Math.max(0, c.x0 / width - padNormX);
-    const y = Math.max(0, c.y0 / height - padNormY);
-    const x2 = Math.min(1, c.x1 / width + padNormX);
-    const y2 = Math.min(1, c.y1 / height + padNormY);
-    const w = Math.max(0.05, x2 - x);
-    const h = Math.max(0.03, y2 - y);
+    const { mx0, my0, mw, mh, mask } = buildSilhouetteMask(c);
+    const x = mx0 / width;
+    const y = my0 / height;
+    const w = Math.max(0.04, mw / width);
+    const h = Math.max(0.025, mh / height);
     const cx = x + w / 2;
     const cy = y + h / 2;
 
@@ -291,7 +390,7 @@ export function detectSpeechBubblesFromRgba(
       }
     }
 
-    return { x, y, w, h, cx, cy, panelIndex: bestPanelIdx };
+    return { x, y, w, h, cx, cy, panelIndex: bestPanelIdx, mask };
   });
 
   // Ordenar estritamente: Quadro -> Cima->Baixo (tolerância 4.5%) -> Esquerda->Direita
@@ -309,6 +408,7 @@ export function detectSpeechBubblesFromRgba(
     h: b.h,
     index: idx,
     panelIndex: b.panelIndex,
+    mask: b.mask,
   }));
 
   return { bubbles, panels };
