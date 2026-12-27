@@ -25,13 +25,22 @@ function isBrightBubblePixel(r: number, g: number, b: number): boolean {
   const minC = Math.min(r, g, b);
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const sat = maxC - minC;
-  // Cobre balões brancos, off-white vintage e caixas de narração claras (amarelo/bege/azul claro)
-  return lum >= 195 && sat <= 72;
+  // Cobre balões brancos, off-white vintage e caixas de narração pastel (rosa Spider-Gwen, amarelo Deadpool, bege, azul claro)
+  return lum >= 188 && sat <= 95;
 }
 
-function isDarkInkPixel(r: number, g: number, b: number): boolean {
+function isContrastInkPixel(
+  r: number,
+  g: number,
+  b: number,
+  bgR: number,
+  bgG: number,
+  bgB: number
+): boolean {
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-  return lum <= 115;
+  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+  // Texto preto clássico OU texto colorido (ex: rosa escuro em caixa rosa clara)
+  return lum <= 118 || bgLum - lum >= 48;
 }
 
 /**
@@ -52,17 +61,11 @@ export function detectSpeechBubblesFromRgba(
 
   const totalPixels = width * height;
   const brightMask = new Uint8Array(totalPixels);
-  const inkMask = new Uint8Array(totalPixels);
 
   for (let i = 0; i < totalPixels; i++) {
     const o = i * 4;
-    const r = data[o];
-    const g = data[o + 1];
-    const b = data[o + 2];
-    if (isBrightBubblePixel(r, g, b)) {
+    if (isBrightBubblePixel(data[o], data[o + 1], data[o + 2])) {
       brightMask[i] = 1;
-    } else if (isDarkInkPixel(r, g, b)) {
-      inkMask[i] = 1;
     }
   }
 
@@ -91,6 +94,9 @@ export function detectSpeechBubblesFromRgba(
       let x1 = x;
       let y1 = y;
       let count = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
       let touchesEdge = false;
 
       while (head < tail) {
@@ -98,6 +104,10 @@ export function detectSpeechBubblesFromRgba(
         const cx = idx % width;
         const cy = (idx - cx) / width;
         count += 1;
+        const po = idx * 4;
+        sumR += data[po];
+        sumG += data[po + 1];
+        sumB += data[po + 2];
 
         if (cx < x0) x0 = cx;
         if (cx > x1) x1 = cx;
@@ -160,6 +170,10 @@ export function detectSpeechBubblesFromRgba(
       const iy0 = y0 + padY;
       const iy1 = Math.max(iy0 + 1, y1 - padY);
 
+      const bgR = sumR / count;
+      const bgG = sumG / count;
+      const bgB = sumB / count;
+
       let inkPixels = 0;
       let brightPixels = 0;
       let innerArea = 0;
@@ -169,8 +183,16 @@ export function detectSpeechBubblesFromRgba(
         let prevInk = false;
         for (let px = ix0; px <= ix1; px++) {
           const pIdx = py * width + px;
+          const po = pIdx * 4;
           innerArea += 1;
-          const isInk = inkMask[pIdx] === 1;
+          const isInk = isContrastInkPixel(
+            data[po],
+            data[po + 1],
+            data[po + 2],
+            bgR,
+            bgG,
+            bgB
+          );
           if (isInk) inkPixels += 1;
           if (brightMask[pIdx] === 1) brightPixels += 1;
           if (px > ix0 && isInk !== prevInk) {

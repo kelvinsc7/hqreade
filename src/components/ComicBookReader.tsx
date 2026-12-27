@@ -123,6 +123,7 @@ export function ComicBookReader({
   const bookContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bubbleCacheRef = useRef<Map<number, BubbleBox[]>>(new Map());
   const pendingLastBubbleRef = useRef(false);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
@@ -1034,41 +1035,91 @@ export function ComicBookReader({
       ? bubbles[Math.min(bubbleIndex, bubbles.length - 1)]
       : null;
 
-  const panelCameraTransform = (() => {
-    if (bubbleFullPageView) {
-      return "translate3d(0px, 0px, 0px) scale(1)";
+  // Recortar o balão ativo em alta definição do canvas da página para o Pop-Out flutuante
+  useEffect(() => {
+    if (
+      readerMode !== "panel" ||
+      zoomMode ||
+      bubbleFullPageView ||
+      panelRendering ||
+      !activeBubble ||
+      !panelCanvasRef.current ||
+      !popoutCanvasRef.current
+    ) {
+      return;
     }
 
-    const availW = Math.max(240, viewport.width - 32);
-    const availH = Math.max(260, viewport.height - 140);
+    const src = panelCanvasRef.current;
+    const dst = popoutCanvasRef.current;
+    if (src.width < 10 || src.height < 10) return;
 
+    const sx = Math.max(0, Math.floor(activeBubble.x * src.width));
+    const sy = Math.max(0, Math.floor(activeBubble.y * src.height));
+    const sw = Math.max(
+      8,
+      Math.min(src.width - sx, Math.ceil(activeBubble.w * src.width))
+    );
+    const sh = Math.max(
+      8,
+      Math.min(src.height - sy, Math.ceil(activeBubble.h * src.height))
+    );
+
+    dst.width = sw;
+    dst.height = sh;
+    const ctx = dst.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+  }, [readerMode, zoomMode, bubbleFullPageView, panelRendering, activeBubble, currentPage]);
+
+  // Posição e tamanho do Pop-Out do balão (página no fundo fica 100% tamanho normal!)
+  const popoutGeometry = (() => {
+    if (!activeBubble || bubbleFullPageView) return null;
+
+    const stageW = panelStageSize.w;
+    const stageH = panelStageSize.h;
+    const rawW = activeBubble.w * stageW;
+    const rawH = activeBubble.h * stageH;
+
+    // Ampliar o balão ~2.0x a 2.5x, limitado a 88% da largura e 48% da altura da página
+    const maxW = stageW * 0.88;
+    const maxH = stageH * 0.48;
+    const targetScale = Math.max(
+      1.65,
+      Math.min(2.45, maxW / Math.max(rawW, 20), maxH / Math.max(rawH, 20))
+    );
+
+    const outW = Math.min(maxW, Math.round(rawW * targetScale));
+    const outH = Math.min(maxH, Math.round(rawH * targetScale));
+
+    // Centralizar sobre a posição original do balão, travando dentro das bordas da página
+    const centerX = (activeBubble.x + activeBubble.w / 2) * stageW;
+    const centerY = (activeBubble.y + activeBubble.h / 2) * stageH;
+
+    const margin = 8;
+    const left = Math.max(
+      margin,
+      Math.min(stageW - outW - margin, Math.round(centerX - outW / 2))
+    );
+    const top = Math.max(
+      margin,
+      Math.min(stageH - outH - margin, Math.round(centerY - outH / 2))
+    );
+
+    return { left, top, width: outW, height: outH };
+  })();
+
+  const panelCameraTransform = (() => {
     if (bubbleFocus) {
-      const s = 3.0;
+      const s = 2.6;
       const dx = (0.5 - bubbleFocus.x) * panelStageSize.w * s;
       const dy = (0.5 - bubbleFocus.y) * panelStageSize.h * s;
       return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s})`;
     }
-
-    // Se a página não tem balões (ex: capa ou página só de ação), mostra inteira
-    if (!activeBubble) {
-      return "translate3d(0px, 0px, 0px) scale(1)";
-    }
-
-    const bubblePixelW = activeBubble.w * panelStageSize.w;
-    const bubblePixelH = activeBubble.h * panelStageSize.h;
-
-    // Enquadrar o balão ocupando confortavelmente ~72% da largura da tela (zoom 1.8x..3.6x)
-    const scaleX = (availW * 0.78) / Math.max(bubblePixelW, 24);
-    const scaleY = (availH * 0.65) / Math.max(bubblePixelH, 24);
-    const s = Math.max(1.75, Math.min(scaleX, scaleY, 3.6));
-
-    const centerX = activeBubble.x + activeBubble.w / 2;
-    const centerY = activeBubble.y + activeBubble.h / 2;
-
-    const dx = (0.5 - centerX) * panelStageSize.w * s;
-    const dy = (0.5 - centerY) * panelStageSize.h * s;
-
-    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(3)})`;
+    // No Modo Balões Pop-Out, a página no fundo permanece sempre em tamanho normal (scale 1)!
+    return "translate3d(0px, 0px, 0px) scale(1)";
   })();
 
   const handlePanelPointerAction = (
@@ -1355,17 +1406,23 @@ export function ComicBookReader({
                 className="w-full h-full block object-contain rounded-sm shadow-2xl"
               />
 
-              {/* Destaque sutil ao redor do balão ativo durante a leitura */}
-              {!bubbleFullPageView && !bubbleFocus && activeBubble && (
+              {/* Pop-Out flutuante APENAS do balão ativo sobre a página em tamanho normal! */}
+              {!bubbleFullPageView && !bubbleFocus && !panelRendering && popoutGeometry && (
                 <div
+                  key={`${currentPage}-${bubbleIndex}`}
                   style={{
-                    left: `${activeBubble.x * 100}%`,
-                    top: `${activeBubble.y * 100}%`,
-                    width: `${activeBubble.w * 100}%`,
-                    height: `${activeBubble.h * 100}%`,
+                    left: `${popoutGeometry.left}px`,
+                    top: `${popoutGeometry.top}px`,
+                    width: `${popoutGeometry.width}px`,
+                    height: `${popoutGeometry.height}px`,
                   }}
-                  className="pointer-events-none absolute rounded-lg border border-amber-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] transition-all duration-300"
-                />
+                  className="hq-bubble-popout pointer-events-none absolute z-20 rounded-xl overflow-hidden bg-white"
+                >
+                  <canvas
+                    ref={popoutCanvasRef}
+                    className="w-full h-full block object-contain"
+                  />
+                </div>
               )}
 
               {/* Sobreposição interativa na visão "Página inteira" com todos os balões numerados */}
