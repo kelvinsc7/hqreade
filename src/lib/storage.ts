@@ -382,10 +382,10 @@ export function clearSagaRatingOverrides(fileId: string): void {
   window.localStorage.removeItem(`${KEY_SAGA_RATINGS}:${fileId}`);
 }
 
-/* ==================== CACHE PERSISTENTE DE BALÕES IA ==================== */
+/* ==================== CACHE PERSISTENTE DE BALÕES E QUADROS IA ==================== */
 
-const KEY_AI_BUBBLES_INDEX = "hqread_ai_bubbles_index_v1";
-const KEY_AI_BUBBLES_PREFIX = "hqread_ai_bubbles_v1:";
+const KEY_AI_PAGE_INDEX = "hqread_ai_page_index_v2";
+const KEY_AI_PAGE_PREFIX = "hqread_ai_page_v2:";
 const MAX_CACHED_AI_COMICS = 12;
 
 export interface CachedAiBubble {
@@ -398,85 +398,98 @@ export interface CachedAiBubble {
   index: number;
 }
 
+export interface CachedAiPanel {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  index: number;
+}
+
+export interface CachedAiPageData {
+  bubbles: CachedAiBubble[];
+  panels: CachedAiPanel[];
+}
+
 function getAiCacheBucketKey(comicId: string, translateToPt: boolean): string {
   return `${comicId}:${translateToPt ? "pt" : "orig"}`;
 }
 
-function loadComicAiBubbleMap(
+function loadComicAiPageMap(
   comicId: string,
   translateToPt: boolean
-): Record<string, CachedAiBubble[]> {
+): Record<string, CachedAiPageData> {
   if (!isBrowser()) return {};
   try {
     const raw = window.localStorage.getItem(
-      `${KEY_AI_BUBBLES_PREFIX}${getAiCacheBucketKey(comicId, translateToPt)}`
+      `${KEY_AI_PAGE_PREFIX}${getAiCacheBucketKey(comicId, translateToPt)}`
     );
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, CachedAiBubble[]>;
+    const parsed = JSON.parse(raw) as Record<string, CachedAiPageData>;
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
 }
 
-export function getCachedAiBubbles(
+export function getCachedAiPage(
   comicId: string,
   pageNumber: number,
   translateToPt: boolean
-): CachedAiBubble[] | null {
-  const map = loadComicAiBubbleMap(comicId, translateToPt);
+): CachedAiPageData | null {
+  const map = loadComicAiPageMap(comicId, translateToPt);
   const entry = map[String(pageNumber)];
-  return Array.isArray(entry) ? entry : null;
+  if (!entry || !Array.isArray(entry.bubbles)) return null;
+  return {
+    bubbles: entry.bubbles,
+    panels: Array.isArray(entry.panels) ? entry.panels : [],
+  };
 }
 
-export function getCachedAiBubblePageNumbers(
+export function getCachedAiPageNumbers(
   comicId: string,
   translateToPt: boolean
 ): number[] {
-  const map = loadComicAiBubbleMap(comicId, translateToPt);
+  const map = loadComicAiPageMap(comicId, translateToPt);
   return Object.keys(map)
     .map((k) => Number(k))
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
-export function saveCachedAiBubbles(
+export function saveCachedAiPage(
   comicId: string,
   pageNumber: number,
   translateToPt: boolean,
-  bubbles: CachedAiBubble[]
+  data: CachedAiPageData
 ): void {
   if (!isBrowser()) return;
   const bucketKey = getAiCacheBucketKey(comicId, translateToPt);
-  const storageKey = `${KEY_AI_BUBBLES_PREFIX}${bucketKey}`;
+  const storageKey = `${KEY_AI_PAGE_PREFIX}${bucketKey}`;
 
   try {
-    const map = loadComicAiBubbleMap(comicId, translateToPt);
-    map[String(pageNumber)] = bubbles;
+    const map = loadComicAiPageMap(comicId, translateToPt);
+    map[String(pageNumber)] = data;
     window.localStorage.setItem(storageKey, JSON.stringify(map));
 
     // LRU: manter no máximo os últimos 12 quadrinhos em cache
-    const idxRaw = window.localStorage.getItem(KEY_AI_BUBBLES_INDEX);
+    const idxRaw = window.localStorage.getItem(KEY_AI_PAGE_INDEX);
     const prevIdx: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
     const nextIdx = [bucketKey, ...prevIdx.filter((k) => k !== bucketKey)];
     while (nextIdx.length > MAX_CACHED_AI_COMICS) {
       const evicted = nextIdx.pop();
       if (evicted) {
-        window.localStorage.removeItem(`${KEY_AI_BUBBLES_PREFIX}${evicted}`);
+        window.localStorage.removeItem(`${KEY_AI_PAGE_PREFIX}${evicted}`);
       }
     }
-    window.localStorage.setItem(KEY_AI_BUBBLES_INDEX, JSON.stringify(nextIdx));
+    window.localStorage.setItem(KEY_AI_PAGE_INDEX, JSON.stringify(nextIdx));
   } catch {
-    // Se estourar quota do localStorage, limpar o item mais antigo
     try {
-      const idxRaw = window.localStorage.getItem(KEY_AI_BUBBLES_INDEX);
+      const idxRaw = window.localStorage.getItem(KEY_AI_PAGE_INDEX);
       const prevIdx: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
       const oldest = prevIdx.pop();
       if (oldest) {
-        window.localStorage.removeItem(`${KEY_AI_BUBBLES_PREFIX}${oldest}`);
-        window.localStorage.setItem(
-          KEY_AI_BUBBLES_INDEX,
-          JSON.stringify(prevIdx)
-        );
+        window.localStorage.removeItem(`${KEY_AI_PAGE_PREFIX}${oldest}`);
+        window.localStorage.setItem(KEY_AI_PAGE_INDEX, JSON.stringify(prevIdx));
       }
     } catch {
       // Ignore

@@ -19,6 +19,14 @@ export interface AiBubbleResult {
   index: number;
 }
 
+export interface AiPanelResult {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  index: number;
+}
+
 function resolveGeminiKey(request: NextRequest): string | null {
   const headerKey = request.headers.get("x-gemini-api-key")?.trim();
   if (headerKey) return headerKey;
@@ -58,16 +66,18 @@ export async function POST(request: NextRequest) {
 
     const prompt = [
       "You are an expert comic book lettering and panel-layout analyzer.",
-      "Detect EVERY real speech bubble, thought bubble, and narration/caption box on this comic book page.",
-      "STRICT RULES:",
+      "Analyze this comic book page and return BOTH:",
+      "A) `panels`: EVERY distinct comic book panel (quadro) on this page, ordered STRICTLY in Western comic reading order (top-to-bottom, left-to-right, respecting multi-row and nested/inset layouts). Each panel has box_2d = [ymin, xmin, ymax, xmax] with integers 0-1000. If it is a single full-page splash or cover, return 1 panel covering the artwork.",
+      "B) `bubbles`: EVERY real speech bubble, thought bubble, and narration/caption box on this page.",
+      "STRICT RULES FOR BUBBLES:",
       "1. IGNORE sound effects / onomatopoeia (e.g. BANG, FWOOSH, GRRRR, CHOMPF), big comic titles/logos, credit bars at the bottom, clouds, teeth, smoke, or background artwork.",
-      "2. Order the bubbles STRICTLY in Western comic reading order: panel by panel (top-to-bottom, left-to-right), and within each panel top-to-bottom, left-to-right.",
+      "2. Order `bubbles` STRICTLY in Western comic reading order: panel by panel (matching the order of `panels`), and within each panel top-to-bottom, left-to-right.",
       "3. For each bubble, return its tight bounding box as box_2d = [ymin, xmin, ymax, xmax] with integers from 0 to 1000.",
       translateToPt
         ? "4. Transcribe the text inside each bubble and translate it into natural, fluent Brazilian Portuguese (PT-BR). Reconstruct any blurry or low-resolution letters accurately using comic dialogue context."
         : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
       "5. Classify kind as 'speech', 'thought', 'narration', or 'shout'.",
-      "6. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty bubbles array.",
+      "6. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
     ].join("\n");
 
     const requestPayload = JSON.stringify({
@@ -91,6 +101,20 @@ export async function POST(request: NextRequest) {
         responseSchema: {
           type: "OBJECT",
           properties: {
+            panels: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  box_2d: {
+                    type: "ARRAY",
+                    items: { type: "INTEGER" },
+                    description: "[ymin, xmin, ymax, xmax] normalized 0-1000",
+                  },
+                },
+                required: ["box_2d"],
+              },
+            },
             bubbles: {
               type: "ARRAY",
               items: {
@@ -111,7 +135,7 @@ export async function POST(request: NextRequest) {
               },
             },
           },
-          required: ["bubbles"],
+          required: ["panels", "bubbles"],
         },
       },
     });
@@ -170,12 +194,38 @@ export async function POST(request: NextRequest) {
 
         const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
         const parsed = JSON.parse(rawText) as {
+          panels?: {
+            box_2d?: number[];
+          }[];
           bubbles?: {
             box_2d?: number[];
             text?: string;
             kind?: AiBubbleKind;
           }[];
         };
+
+        const panels: AiPanelResult[] = [];
+        for (const item of parsed.panels || []) {
+          const box = item.box_2d;
+          if (!Array.isArray(box) || box.length !== 4) continue;
+
+          const ymin = Math.max(0, Math.min(1000, Number(box[0]))) / 1000;
+          const xmin = Math.max(0, Math.min(1000, Number(box[1]))) / 1000;
+          const ymax = Math.max(0, Math.min(1000, Number(box[2]))) / 1000;
+          const xmax = Math.max(0, Math.min(1000, Number(box[3]))) / 1000;
+
+          const w = xmax - xmin;
+          const h = ymax - ymin;
+          if (w < 0.08 || h < 0.06) continue;
+
+          panels.push({
+            x: xmin,
+            y: ymin,
+            w,
+            h,
+            index: panels.length,
+          });
+        }
 
         const bubbles: AiBubbleResult[] = [];
         for (const item of parsed.bubbles || []) {
@@ -204,6 +254,7 @@ export async function POST(request: NextRequest) {
         }
 
         return NextResponse.json({
+          panels,
           bubbles,
           model: model.id,
           source: "ai",

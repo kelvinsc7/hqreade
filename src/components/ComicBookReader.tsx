@@ -40,13 +40,13 @@ import {
 import type { PanelBox } from "@/lib/panelDetector";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
-  getCachedAiBubblePageNumbers,
-  getCachedAiBubbles,
+  getCachedAiPage,
+  getCachedAiPageNumbers,
   getComicRatingById,
   getSavedReaderMode,
   markComicCompletedAndQueueNext,
   ReaderMode,
-  saveCachedAiBubbles,
+  saveCachedAiPage,
   saveComicRating,
   saveReaderMode,
   saveReadingProgress,
@@ -134,6 +134,7 @@ export function ComicBookReader({
     total: number;
   }>({ done: 0, total: 0 });
   const [crispTextMode, setCrispTextMode] = useState(true);
+  const [panelBubbleOverlay, setPanelBubbleOverlay] = useState(false);
   const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
@@ -150,10 +151,12 @@ export function ComicBookReader({
   const detectionCacheRef = useRef<
     Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
-  const aiBubblesCacheRef = useRef<Map<string, BubbleBox[]>>(new Map());
-  const inFlightAiRef = useRef<Map<string, Promise<BubbleBox[] | null>>>(
-    new Map()
-  );
+  const aiPageCacheRef = useRef<
+    Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
+  >(new Map());
+  const inFlightAiRef = useRef<
+    Map<string, Promise<{ bubbles: BubbleBox[]; panels: PanelBox[] } | null>>
+  >(new Map());
   const aiAuthFailedRef = useRef(false);
   const currentPageRef = useRef(currentPage);
   const pendingLastStepRef = useRef(false);
@@ -731,29 +734,35 @@ export function ComicBookReader({
     currentPageRef.current = currentPage;
   }, [currentPage]);
 
-  // Helper centralizado de análise de balões via Gemini Vision (com cache persistente + deduplicação + timeout)
-  const analyzePageBubblesWithAi = useCallback(
+  // Helper centralizado de análise de quadros e balões via Gemini Vision (com cache persistente + deduplicação + timeout)
+  const analyzePageWithAi = useCallback(
     async (
       pageNumber: number,
       translatePt: boolean,
       sourceCanvas?: HTMLCanvasElement | null
-    ): Promise<BubbleBox[] | null> => {
+    ): Promise<{ bubbles: BubbleBox[]; panels: PanelBox[] } | null> => {
       if (pageNumber <= 1 || aiAuthFailedRef.current) return null;
 
       const aiKey = `${source.id}:${pageNumber}:${translatePt ? "pt" : "orig"}`;
 
-      const memHit = aiBubblesCacheRef.current.get(aiKey);
+      const memHit = aiPageCacheRef.current.get(aiKey);
       if (memHit) return memHit;
 
-      const diskHit = getCachedAiBubbles(source.id, pageNumber, translatePt);
+      const diskHit = getCachedAiPage(source.id, pageNumber, translatePt);
       if (diskHit) {
-        const mapped: BubbleBox[] = diskHit.map((b, idx) => ({
-          ...b,
-          index: idx,
-          panelIndex: 0,
-          source: "ai" as const,
-        }));
-        aiBubblesCacheRef.current.set(aiKey, mapped);
+        const mapped = {
+          bubbles: diskHit.bubbles.map((b, idx) => ({
+            ...b,
+            index: idx,
+            panelIndex: 0,
+            source: "ai" as const,
+          })),
+          panels: diskHit.panels.map((p, idx) => ({
+            ...p,
+            index: idx,
+          })),
+        };
+        aiPageCacheRef.current.set(aiKey, mapped);
         return mapped;
       }
 
@@ -762,7 +771,10 @@ export function ComicBookReader({
         return existingPromise;
       }
 
-      const runPromise = (async (): Promise<BubbleBox[] | null> => {
+      const runPromise = (async (): Promise<{
+        bubbles: BubbleBox[];
+        panels: PanelBox[];
+      } | null> => {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 15000);
 
@@ -831,6 +843,13 @@ export function ComicBookReader({
           }
 
           const json = (await aiRes.json()) as {
+            panels?: {
+              x: number;
+              y: number;
+              w: number;
+              h: number;
+              index: number;
+            }[];
             bubbles?: {
               x: number;
               y: number;
@@ -844,19 +863,34 @@ export function ComicBookReader({
 
           if (!Array.isArray(json.bubbles)) return null;
 
-          const mapped: BubbleBox[] = json.bubbles.map((b, idx) => ({
+          const mappedBubbles: BubbleBox[] = json.bubbles.map((b, idx) => ({
             ...b,
             index: idx,
             panelIndex: 0,
             source: "ai" as const,
           }));
 
-          aiBubblesCacheRef.current.set(aiKey, mapped);
-          saveCachedAiBubbles(source.id, pageNumber, translatePt, json.bubbles);
-          return mapped;
+          const mappedPanels: PanelBox[] = Array.isArray(json.panels)
+            ? json.panels.map((p, idx) => ({
+                ...p,
+                index: idx,
+              }))
+            : [];
+
+          const result = {
+            bubbles: mappedBubbles,
+            panels: mappedPanels,
+          };
+
+          aiPageCacheRef.current.set(aiKey, result);
+          saveCachedAiPage(source.id, pageNumber, translatePt, {
+            bubbles: json.bubbles,
+            panels: Array.isArray(json.panels) ? json.panels : [],
+          });
+          return result;
         } catch (err) {
           console.warn(
-            `IA balões pág ${pageNumber} (fallback local):`,
+            `IA pág ${pageNumber} (fallback local):`,
             err instanceof Error ? err.message : err
           );
           return null;
@@ -882,7 +916,7 @@ export function ComicBookReader({
 
     // Hidratar progresso inicial a partir do cache persistente
     const alreadyCachedPages = new Set(
-      getCachedAiBubblePageNumbers(source.id, translateToPt).filter(
+      getCachedAiPageNumbers(source.id, translateToPt).filter(
         (p) => p >= 2 && p <= numPages
       )
     );
@@ -914,7 +948,7 @@ export function ComicBookReader({
         if (idx >= queue.length) break;
         const pageNum = queue[idx];
 
-        const res = await analyzePageBubblesWithAi(pageNum, translateToPt);
+        const res = await analyzePageWithAi(pageNum, translateToPt);
         if (cancelled) break;
 
         if (res !== null) {
@@ -949,7 +983,7 @@ export function ComicBookReader({
     source.id,
     translateToPt,
     geminiApiKey,
-    analyzePageBubblesWithAi,
+    analyzePageWithAi,
   ]);
 
   useEffect(() => {
@@ -984,21 +1018,21 @@ export function ComicBookReader({
       );
       if (cancelled || !ok) return;
 
-      const cacheKey = `${currentPage}:${readerMode}:${translateToPt ? "pt" : "orig"}`;
+      const cacheKey = `${currentPage}:${translateToPt ? "pt" : "orig"}`;
       let cached = detectionCacheRef.current.get(cacheKey);
 
       if (!cached) {
-        // Sempre detectar os quadros localmente (instantâneo ~10ms)
+        // Sempre detectar quadros localmente como fallback instantâneo (~10ms)
         const localRes = detectSpeechBubblesFromCanvas(canvas, {
           isCoverPage: currentPage === 1,
         });
 
-        // No Modo Balões (exceto capa), usar Gemini Vision IA (instantâneo se já pré-carregado!)
-        if (readerMode === "bubble" && currentPage > 1) {
+        // Usar Gemini Vision IA tanto no Modo Balões quanto no Modo Quadros (ordenação inteligente + tradução!)
+        if (currentPage > 1) {
           const aiKey = `${source.id}:${currentPage}:${translateToPt ? "pt" : "orig"}`;
           const alreadyReady =
-            aiBubblesCacheRef.current.has(aiKey) ||
-            getCachedAiBubbles(source.id, currentPage, translateToPt) !== null;
+            aiPageCacheRef.current.has(aiKey) ||
+            getCachedAiPage(source.id, currentPage, translateToPt) !== null;
 
           setPanelRendering(false);
           if (!alreadyReady) {
@@ -1006,16 +1040,17 @@ export function ComicBookReader({
           }
 
           try {
-            const aiBubbles = await analyzePageBubblesWithAi(
+            const aiData = await analyzePageWithAi(
               currentPage,
               translateToPt,
               canvas
             );
 
-            if (!cancelled && aiBubbles) {
+            if (!cancelled && aiData) {
               cached = {
-                panels: localRes.panels,
-                bubbles: aiBubbles,
+                panels:
+                  aiData.panels.length > 0 ? aiData.panels : localRes.panels,
+                bubbles: aiData.bubbles,
               };
             }
           } finally {
@@ -1071,7 +1106,7 @@ export function ComicBookReader({
     currentPage,
     viewport.width,
     drawPageToTargetCanvas,
-    analyzePageBubblesWithAi,
+    analyzePageWithAi,
   ]);
 
   // Salvar progresso, renderizar janela e detectar conclusão da HQ (auto-próximo!)
@@ -1507,12 +1542,13 @@ export function ComicBookReader({
     const centerY = (activeBubble.y + activeBubble.h / 2) * stageH;
 
     const margin = 8;
+    const topSafeMargin = showHud ? 58 : 10;
     const left = Math.max(
       margin,
       Math.min(stageW - outW - margin, Math.round(centerX - outW / 2))
     );
     const top = Math.max(
-      margin,
+      topSafeMargin,
       Math.min(stageH - outH - margin, Math.round(centerY - outH / 2))
     );
 
@@ -1862,27 +1898,72 @@ export function ComicBookReader({
                 activeBubble &&
                 popoutGeometry &&
                 (showCrispAiBubble ? (
-                  <div
-                    key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
-                    style={{
-                      left: `${Math.max(8, Math.min(panelStageSize.w - Math.min(panelStageSize.w * 0.88, Math.max(210, popoutGeometry.width)) - 8, popoutGeometry.left))}px`,
-                      top: `${popoutGeometry.top}px`,
-                      width: `${Math.min(panelStageSize.w * 0.88, Math.max(210, popoutGeometry.width))}px`,
-                    }}
-                    className={`hq-bubble-popout pointer-events-none absolute z-20 px-4 py-3 text-center leading-snug tracking-tight ${
-                      activeBubble.kind === "narration"
-                        ? "rounded-md bg-amber-100 text-zinc-950 border-2 border-zinc-950 font-semibold"
-                        : activeBubble.kind === "thought"
-                          ? "rounded-3xl bg-white text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
-                          : activeBubble.kind === "shout"
-                            ? "rounded-2xl bg-white text-zinc-950 border-[3px] border-red-600 font-black uppercase"
-                            : "rounded-[24px] bg-white text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
-                    }`}
-                  >
-                    <span className="block text-[13px] sm:text-sm break-words">
-                      {activeBubble.text}
-                    </span>
-                  </div>
+                  (() => {
+                    const txtLen = activeBubble.text?.length || 0;
+                    const isLong = txtLen > 160;
+                    const isMedium = txtLen > 75 && txtLen <= 160;
+                    const boxW = Math.min(
+                      panelStageSize.w * (isLong ? 0.86 : 0.78),
+                      Math.max(isLong ? 240 : 175, popoutGeometry.width)
+                    );
+                    const clampedLeft = Math.max(
+                      8,
+                      Math.min(
+                        panelStageSize.w - boxW - 8,
+                        Math.round(
+                          (activeBubble.x + activeBubble.w / 2) *
+                            panelStageSize.w -
+                            boxW / 2
+                        )
+                      )
+                    );
+                    const estMaxH = Math.round(panelStageSize.h * 0.34);
+                    const clampedTop = Math.max(
+                      showHud ? 58 : 8,
+                      Math.min(
+                        panelStageSize.h - Math.min(estMaxH, 160) - 8,
+                        popoutGeometry.top
+                      )
+                    );
+                    return (
+                      <div
+                        key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
+                        style={{
+                          left: `${clampedLeft}px`,
+                          top: `${clampedTop}px`,
+                          width: `${boxW}px`,
+                          maxHeight: `${estMaxH}px`,
+                        }}
+                        className={`hq-bubble-popout pointer-events-none absolute z-20 overflow-hidden text-center tracking-tight ${
+                          isLong
+                            ? "px-2.5 py-1.5 leading-tight"
+                            : isMedium
+                              ? "px-3 py-2 leading-snug"
+                              : "px-3.5 py-2.5 leading-snug"
+                        } ${
+                          activeBubble.kind === "narration"
+                            ? "rounded-md bg-amber-100/95 text-zinc-950 border-2 border-zinc-950 font-semibold"
+                            : activeBubble.kind === "thought"
+                              ? "rounded-2xl bg-white/95 text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
+                              : activeBubble.kind === "shout"
+                                ? "rounded-2xl bg-white/95 text-zinc-950 border-[3px] border-red-600 font-black uppercase"
+                                : "rounded-[20px] bg-white/95 text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
+                        }`}
+                      >
+                        <span
+                          className={`block break-words ${
+                            isLong
+                              ? "text-[10px] sm:text-[11px]"
+                              : isMedium
+                                ? "text-[11px] sm:text-[12px]"
+                                : "text-[12px] sm:text-[13px]"
+                          }`}
+                        >
+                          {activeBubble.text}
+                        </span>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div
                     key={`img-${currentPage}-${bubbleIndex}`}
@@ -1900,6 +1981,51 @@ export function ComicBookReader({
                     />
                   </div>
                 ))}
+
+              {/* Modo Quadros + Balões IA / Tradução PT: sobrepõe balões nítidos/traduzidos dentro do quadro em zoom */}
+              {readerMode === "panel" &&
+                !bubbleFullPageView &&
+                !panelRendering &&
+                !aiAnalyzing &&
+                (panelBubbleOverlay || translateToPt) &&
+                bubbles.length > 0 &&
+                bubbles
+                  .filter((b) => {
+                    if (!b.text) return false;
+                    const cx = b.x + b.w / 2;
+                    const cy = b.y + b.h / 2;
+                    const pad = 0.025;
+                    return (
+                      cx >= activePanel.x - pad &&
+                      cx <= activePanel.x + activePanel.w + pad &&
+                      cy >= activePanel.y - pad &&
+                      cy <= activePanel.y + activePanel.h + pad
+                    );
+                  })
+                  .map((b, idx) => (
+                    <div
+                      key={`panel-ai-b-${currentPage}-${panelIndex}-${idx}-${translateToPt}`}
+                      style={{
+                        left: `${Math.max(0.5, b.x * 100)}%`,
+                        top: `${Math.max(0.5, b.y * 100)}%`,
+                        width: `${Math.min(96, Math.max(b.w * 100, 14))}%`,
+                        minHeight: `${b.h * 100}%`,
+                      }}
+                      className={`pointer-events-none absolute z-20 flex items-center justify-center px-1.5 py-1 text-center leading-[1.15] tracking-tight shadow-md ${
+                        b.kind === "narration"
+                          ? "rounded-sm bg-amber-100/95 text-zinc-950 border border-zinc-950 font-semibold"
+                          : b.kind === "thought"
+                            ? "rounded-2xl bg-white/95 text-zinc-950 border border-dashed border-zinc-800 italic font-medium"
+                            : b.kind === "shout"
+                              ? "rounded-xl bg-white/95 text-zinc-950 border-2 border-red-600 font-black uppercase"
+                              : "rounded-xl bg-white/95 text-zinc-950 border border-zinc-900 font-bold uppercase"
+                      }`}
+                    >
+                      <span className="block text-[7px] sm:text-[8.5px] break-words">
+                        {b.text}
+                      </span>
+                    </div>
+                  ))}
 
               {/* Sobreposição interativa na visão "Página inteira" (Quadros ou Balões numerados) */}
               {bubbleFullPageView &&
@@ -1943,189 +2069,88 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Indicador flutuante + controles de IA / Página Inteira / Lista de Ordem */}
-            <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-1.5 max-w-[96vw]">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/85 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-zinc-200">
-                {aiAnalyzing ? (
-                  <>
-                    <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
-                    <span>IA lendo balões...</span>
-                  </>
-                ) : bubbleFocus ? (
-                  "Zoom manual • toque para voltar"
-                ) : readerMode === "panel" ? (
-                  bubbleFullPageView ? (
-                    `Toque em um quadro (1–${panels.length})`
-                  ) : (
-                    `Quadro ${panelIndex + 1} de ${panels.length} • Pág. ${currentPage}`
-                  )
-                ) : bubbleFullPageView ? (
-                  bubbles.length > 0 ? (
-                    `Toque em um balão (1–${bubbles.length})`
-                  ) : (
-                    "Nenhum balão nesta página"
-                  )
-                ) : bubbles.length > 0 ? (
-                  <>
-                    {activeBubble?.source === "ai" && (
-                      <Sparkles className="w-3 h-3 text-amber-400" />
-                    )}
-                    <span>
-                      Balão {bubbleIndex + 1} de {bubbles.length} • Pág.{" "}
-                      {currentPage}
-                    </span>
-                  </>
-                ) : (
-                  `Página inteira • Pág. ${currentPage}`
-                )}
-              </span>
-
-              {readerMode === "bubble" && aiPreloadProgress.total > 0 && (
-                <span
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-semibold backdrop-blur-md ${
-                    aiPreloadProgress.done >= aiPreloadProgress.total
-                      ? "bg-emerald-950/80 border-emerald-500/35 text-emerald-300"
-                      : "bg-black/80 border-amber-500/30 text-amber-300"
-                  }`}
-                  title="Pré-análise inteligente dos balões de toda a HQ em segundo plano"
-                >
-                  <Sparkles
-                    className={`w-3 h-3 ${
-                      aiPreloadProgress.done < aiPreloadProgress.total
-                        ? "animate-pulse"
-                        : ""
-                    }`}
-                  />
-                  <span>
-                    {aiPreloadProgress.done >= aiPreloadProgress.total
-                      ? `HQ pronta (${aiPreloadProgress.total}/${aiPreloadProgress.total})`
-                      : `IA ${aiPreloadProgress.done}/${aiPreloadProgress.total} págs`}
-                  </span>
+            {/* Aviso discreto apenas quando a página atual ainda está sendo lida pela IA (nunca cobre o topo!) */}
+            {aiAnalyzing && (
+              <div className="fixed bottom-28 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/85 backdrop-blur-md border border-amber-500/35 text-[11px] font-semibold text-amber-300 shadow-lg">
+                  <Sparkles className="w-3.5 h-3.5 animate-pulse" />
+                  <span>IA analisando página {currentPage}...</span>
                 </span>
-              )}
-
-              {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCrispTextMode((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
-                    crispTextMode
-                      ? "bg-amber-500 border-amber-400 text-zinc-950"
-                      : "bg-black/80 border-white/15 text-zinc-200"
-                  }`}
-                  title="Alternar entre texto nítido reescrito pela IA e imagem original"
-                >
-                  <Type className="w-3.5 h-3.5" />
-                  <span>{crispTextMode ? "Texto IA" : "Original"}</span>
-                </button>
-              )}
-
-              {readerMode === "bubble" && currentPage > 1 && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setTranslateToPt((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
-                    translateToPt
-                      ? "bg-emerald-600 border-emerald-500 text-white"
-                      : "bg-black/80 border-white/15 text-zinc-200"
-                  }`}
-                  title="Traduzir balões em inglês para Português (PT-BR)"
-                >
-                  <Languages className="w-3.5 h-3.5" />
-                  <span>PT</span>
-                </button>
-              )}
-
-              {readerMode === "bubble" && bubbles.length > 0 && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleListOpen((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
-                    bubbleListOpen
-                      ? "bg-red-600 border-red-500 text-white"
-                      : "bg-black/80 border-white/15 text-zinc-200"
-                  }`}
-                  title="Ver lista e ordem dos balões"
-                >
-                  <ListOrdered className="w-3.5 h-3.5" />
-                  <span>Ordem</span>
-                </button>
-              )}
-
-              {(readerMode === "panel" || bubbles.length > 0) && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleFocus(null);
-                    setBubbleListOpen(false);
-                    setBubbleFullPageView((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
-                    bubbleFullPageView
-                      ? "bg-red-600 border-red-500 text-white"
-                      : "bg-black/80 border-white/15 text-zinc-200"
-                  }`}
-                  title="Ver página inteira com numeração"
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">
-                    {bubbleFullPageView ? "Voltar" : "Página inteira"}
-                  </span>
-                </button>
-              )}
-            </div>
-
-            {/* Painel de Lista/Ordem dos Balões para pular direto para qualquer balão */}
-            {readerMode === "bubble" && bubbleListOpen && bubbles.length > 0 && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="fixed bottom-24 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[50dvh] overflow-y-auto"
-              >
-                <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
-                  <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
-                    <ListOrdered className="w-4 h-4 text-red-500" />
-                    Ordem dos Balões — Pág. {currentPage}
-                  </span>
-                  <button
-                    onClick={() => setBubbleListOpen(false)}
-                    className="text-zinc-400 hover:text-white"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  {bubbles.map((b, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => {
-                        setBubbleIndex(idx);
-                        setBubbleFullPageView(false);
-                        setBubbleListOpen(false);
-                      }}
-                      className={`w-full flex items-start gap-2.5 p-2 rounded-xl border text-left transition ${
-                        idx === bubbleIndex
-                          ? "bg-red-600/20 border-red-500/60 text-white"
-                          : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
-                      }`}
-                    >
-                      <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
-                        {idx + 1}
-                      </span>
-                      <span className="text-xs leading-snug line-clamp-2">
-                        {b.text || `Balão #${idx + 1}`}
-                      </span>
-                    </button>
-                  ))}
-                </div>
               </div>
             )}
+
+            {/* Painel de Lista/Ordem dos Balões ou Quadros para pular direto */}
+            {isGuidedMode &&
+              bubbleListOpen &&
+              (readerMode === "panel" ? panels.length > 0 : bubbles.length > 0) && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="fixed bottom-32 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[50dvh] overflow-y-auto"
+                >
+                  <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
+                    <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                      <ListOrdered className="w-4 h-4 text-red-500" />
+                      {readerMode === "panel"
+                        ? `Ordem dos Quadros — Pág. ${currentPage}`
+                        : `Ordem dos Balões — Pág. ${currentPage}`}
+                    </span>
+                    <button
+                      onClick={() => setBubbleListOpen(false)}
+                      className="text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {readerMode === "panel"
+                      ? panels.map((_, idx) => (
+                          <button
+                            key={idx}
+                            onClick={() => {
+                              setPanelIndex(idx);
+                              setBubbleFullPageView(false);
+                              setBubbleListOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-2.5 p-2 rounded-xl border text-left transition ${
+                              idx === panelIndex
+                                ? "bg-red-600/20 border-red-500/60 text-white"
+                                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                            }`}
+                          >
+                            <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="text-xs font-medium">
+                              Quadro #{idx + 1}
+                            </span>
+                          </button>
+                        ))
+                      : bubbles.map((b, idx) => (
+                          <button
+                            key={idx}
+                            onClick={() => {
+                              setBubbleIndex(idx);
+                              setBubbleFullPageView(false);
+                              setBubbleListOpen(false);
+                            }}
+                            className={`w-full flex items-start gap-2.5 p-2 rounded-xl border text-left transition ${
+                              idx === bubbleIndex
+                                ? "bg-red-600/20 border-red-500/60 text-white"
+                                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                            }`}
+                          >
+                            <span className="w-6 h-6 rounded-lg bg-red-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="text-xs leading-snug line-clamp-2">
+                              {b.text || `Balão #${idx + 1}`}
+                            </span>
+                          </button>
+                        ))}
+                  </div>
+                </div>
+              )}
           </div>
         )}
 
@@ -2372,12 +2397,144 @@ export function ComicBookReader({
       {/* Barra inferior (Navegação e Scrubber de páginas) */}
       {!loading && !error && numPages > 0 && (
         <footer
-          className={`fixed bottom-0 left-0 right-0 z-30 px-3 pt-4 pb-5 bg-gradient-to-t from-black/95 via-black/80 to-transparent transition-all duration-200 ${
+          className={`fixed bottom-0 left-0 right-0 z-30 px-3 pt-3 pb-4 bg-gradient-to-t from-black/95 via-black/85 to-transparent transition-all duration-200 ${
             showHud
               ? "opacity-100 translate-y-0"
               : "opacity-0 translate-y-full pointer-events-none"
           }`}
         >
+          {/* Barra de controles IA para Modos Quadros e Balões (posicionada no rodapé para nunca cobrir o topo da página!) */}
+          {!zoomMode && isGuidedMode && (
+            <div className="max-w-2xl mx-auto mb-2.5 flex items-center justify-center flex-wrap gap-1.5">
+              {aiPreloadProgress.total > 0 && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-semibold backdrop-blur-md ${
+                    aiPreloadProgress.done >= aiPreloadProgress.total
+                      ? "bg-emerald-950/80 border-emerald-500/35 text-emerald-300"
+                      : "bg-zinc-900/90 border-amber-500/30 text-amber-300"
+                  }`}
+                  title="Pré-análise inteligente de toda a HQ em segundo plano"
+                >
+                  <Sparkles
+                    className={`w-3 h-3 ${
+                      aiPreloadProgress.done < aiPreloadProgress.total
+                        ? "animate-pulse"
+                        : ""
+                    }`}
+                  />
+                  <span>
+                    {aiPreloadProgress.done >= aiPreloadProgress.total
+                      ? `IA pronta (${aiPreloadProgress.total}/${aiPreloadProgress.total})`
+                      : `IA ${aiPreloadProgress.done}/${aiPreloadProgress.total}`}
+                  </span>
+                </span>
+              )}
+
+              {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCrispTextMode((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                    crispTextMode
+                      ? "bg-amber-500 border-amber-400 text-zinc-950"
+                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                  }`}
+                  title="Alternar entre texto nítido reescrito pela IA e imagem original"
+                >
+                  <Type className="w-3.5 h-3.5" />
+                  <span>{crispTextMode ? "Texto IA" : "Original"}</span>
+                </button>
+              )}
+
+              {readerMode === "panel" && currentPage > 1 && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPanelBubbleOverlay((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                    panelBubbleOverlay || translateToPt
+                      ? "bg-amber-500 border-amber-400 text-zinc-950"
+                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                  }`}
+                  title="Sobrepor balões reescritos pela IA dentro do quadro em zoom"
+                >
+                  <MessageSquareText className="w-3.5 h-3.5" />
+                  <span>Balões IA</span>
+                </button>
+              )}
+
+              {currentPage > 1 && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTranslateToPt((prev) => {
+                      const next = !prev;
+                      if (next && readerMode === "panel") {
+                        setPanelBubbleOverlay(true);
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                    translateToPt
+                      ? "bg-emerald-600 border-emerald-500 text-white"
+                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                  }`}
+                  title="Traduzir balões em inglês para Português (PT-BR)"
+                >
+                  <Languages className="w-3.5 h-3.5" />
+                  <span>PT</span>
+                </button>
+              )}
+
+              {(readerMode === "panel" ? panels.length > 0 : bubbles.length > 0) &&
+                !aiAnalyzing && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setBubbleListOpen((v) => !v);
+                    }}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                      bubbleListOpen
+                        ? "bg-red-600 border-red-500 text-white"
+                        : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                    }`}
+                    title={
+                      readerMode === "panel"
+                        ? "Ver lista e ordem dos quadros"
+                        : "Ver lista e ordem dos balões"
+                    }
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>Ordem</span>
+                  </button>
+                )}
+
+              {(readerMode === "panel" || bubbles.length > 0) && !aiAnalyzing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBubbleFocus(null);
+                    setBubbleListOpen(false);
+                    setBubbleFullPageView((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                    bubbleFullPageView
+                      ? "bg-red-600 border-red-500 text-white"
+                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                  }`}
+                  title="Ver página inteira com numeração"
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>{bubbleFullPageView ? "Voltar" : "Página inteira"}</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="max-w-2xl mx-auto flex items-center gap-3">
             <button
               onClick={goPrev}
