@@ -27,15 +27,15 @@ interface VerifiedCandidate {
   mask: BubbleMask;
 }
 
-const BUBBLE_ANALYSIS_MAX_WIDTH = 440;
+const BUBBLE_ANALYSIS_MAX_WIDTH = 480;
 
 function isBrightBubblePixel(r: number, g: number, b: number): boolean {
   const maxC = Math.max(r, g, b);
   const minC = Math.min(r, g, b);
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const sat = maxC - minC;
-  // Balões brancos puros OU caixas de narração pastel (rosa, amarelo claro, bege claro)
-  return (lum >= 216 && sat <= 42) || (lum >= 202 && sat <= 78);
+  // Balões brancos nítidos OU caixas de narração pastel muito claras (ex: rosa Spider-Gwen, amarelo Deadpool)
+  return (lum >= 220 && sat <= 38) || (lum >= 206 && sat <= 82);
 }
 
 function isInteriorLetterInk(
@@ -48,16 +48,16 @@ function isInteriorLetterInk(
 ): boolean {
   const lum = 0.299 * r + 0.587 * g + 0.114 * b;
   const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
-  return lum <= 115 || bgLum - lum >= 65;
+  return lum <= 120 || bgLum - lum >= 60;
 }
 
 /**
  * Detecta especificamente BALÕES DE FALA e CAIXAS DE NARRAÇÃO em uma página de HQ.
  *
- * Usa verificação por BURACOS VERDADEIRAMENTE ENCLAUSURADOS (exterior flood-fill):
- * - Letras reais dentro de um balão são ilhas escuras 100% cercadas pelo fundo claro do balão.
- * - Letras gigantes vazadas (ex: "C"), dentes de monstros (VVVV), nuvens côncavas ou rochas
- *   NÃO possuem buracos de texto enclausurados e são descartados automaticamente.
+ * Combina 3 verificações:
+ * 1. Flood-fill exterior -> garante que apenas tinta VERDADEIRAMENTE ENCLAUSURADA conta (elimina dentes, letra "C", nuvens).
+ * 2. Contagem de LETRAS individuais enclausuradas (pequenos componentes de tinta de tamanho de letra, >= 6 letras) -> elimina areia, terra e rachaduras.
+ * 3. Solidez calculada no NÚCLEO do balão (ignorando a cauda fina de fala) -> captura balões com cauda comprida como "NÃO IRIA LHE FAZER MAL!".
  */
 export function detectSpeechBubblesFromRgba(
   data: Uint8ClampedArray,
@@ -85,10 +85,10 @@ export function detectSpeechBubblesFromRgba(
   const queue = new Int32Array(totalPixels);
   const verified: VerifiedCandidate[] = [];
 
-  const minW = Math.max(18, Math.floor(width * 0.055));
-  const maxW = Math.floor(width * 0.52);
+  const minW = Math.max(18, Math.floor(width * 0.05));
+  const maxW = Math.floor(width * 0.54);
   const minH = Math.max(12, Math.floor(height * 0.022));
-  const maxH = Math.floor(height * 0.26);
+  const maxH = Math.floor(height * 0.36); // Permite balões com cauda longa apontando para o personagem
 
   let nextComp = 0;
 
@@ -177,23 +177,20 @@ export function detectSpeechBubblesFromRgba(
       const bh = y1 - y0 + 1;
       if (bw < minW || bw > maxW || bh < minH || bh > maxH) continue;
 
-      const aspect = bw / bh;
-      if (aspect > 5.5 || aspect < 0.4) continue;
-
-      // 1. Verificar uniformidade do fundo do balão (balões têm preenchimento chapado,
-      //    enquanto nuvens/rochas/pele têm sombreamento com variância alta)
+      // 1. Uniformidade do fundo: balões têm cor chapada (baixa variância); areia/rocha têm textura/sombra
       const avgLum = sumLum / count;
       const lumVar = Math.max(0, sumLumSq / count - avgLum * avgLum);
       const lumStd = Math.sqrt(lumVar);
-      if (lumStd > 19) continue;
-
       const bgR = sumR / count;
       const bgG = sumG / count;
       const bgB = sumB / count;
+      const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
 
-      // 2. Flood-fill EXTERIOR no recorte do candidato para separar:
-      //    - exterior = 1 (tudo fora do contorno do balão, incluindo concavidades de "C", dentes, nuvens)
-      //    - exterior = 0 (interior sólido do balão + letras enclausuradas lá dentro!)
+      // Se o fundo não é branco puro (ex: areia/bege), exige uniformidade ainda mais rigorosa
+      if (bgSat > 24 && lumStd > 11.5) continue;
+      if (lumStd > 17) continue;
+
+      // 2. Flood-fill EXTERIOR no recorte do candidato
       const pad = 3;
       const mx0 = Math.max(0, x0 - pad);
       const my0 = Math.max(0, y0 - pad);
@@ -245,14 +242,19 @@ export function detectSpeechBubblesFromRgba(
         if (ly < mh - 1) enqueueExt(i + mw);
       }
 
-      // 3. Calcular solidez da forma (balões ovais/retangulares preenchem >= 52% da bounding box)
+      // 3. Medir largura sólida por linha para isolar o NÚCLEO do balão (ignorando cauda fina!)
+      const rowSolidWidths = new Int32Array(mh);
+      let maxRowSolidW = 0;
       let solidCount = 0;
       let enclosedInkCount = 0;
       let totalTextTransitions = 0;
       let textLikeRows = 0;
 
+      const enclosedInkMask = new Uint8Array(size);
+
       for (let ly = 0; ly < mh; ly++) {
         const gy = my0 + ly;
+        let rowSolid = 0;
         let rowTransitions = 0;
         let prevInk = false;
         let insideSolid = false;
@@ -265,11 +267,11 @@ export function detectSpeechBubblesFromRgba(
             continue;
           }
 
+          rowSolid += 1;
           solidCount += 1;
-          const isHole = base[li] === 0;
-          let isInk = false;
 
-          if (isHole) {
+          let isInk = false;
+          if (base[li] === 0) {
             const gx = mx0 + lx;
             const po = (gy * width + gx) * 4;
             isInk = isInteriorLetterInk(
@@ -280,7 +282,10 @@ export function detectSpeechBubblesFromRgba(
               bgG,
               bgB
             );
-            if (isInk) enclosedInkCount += 1;
+            if (isInk) {
+              enclosedInkCount += 1;
+              enclosedInkMask[li] = 1;
+            }
           }
 
           if (insideSolid && isInk !== prevInk) {
@@ -290,26 +295,100 @@ export function detectSpeechBubblesFromRgba(
           prevInk = isInk;
         }
 
+        rowSolidWidths[ly] = rowSolid;
+        if (rowSolid > maxRowSolidW) maxRowSolidW = rowSolid;
         totalTextTransitions += rowTransitions;
         if (rowTransitions >= 4) {
           textLikeRows += 1;
         }
       }
 
-      const solidity = solidCount / (bw * bh);
-      if (solidity < 0.52) continue;
+      if (maxRowSolidW < minW || solidCount <= 0) continue;
 
-      const enclosedInkRatio = solidCount > 0 ? enclosedInkCount / solidCount : 0;
+      // Solidez do NÚCLEO (apenas linhas com largura >= 32% da largura máxima — ignora caudas longas!)
+      let coreRows = 0;
+      let coreSolidPixels = 0;
+      for (let ly = 0; ly < mh; ly++) {
+        if (rowSolidWidths[ly] >= maxRowSolidW * 0.32) {
+          coreRows += 1;
+          coreSolidPixels += rowSolidWidths[ly];
+        }
+      }
+      if (coreRows < minH * 0.8) continue;
 
-      // Assinatura inequívoca de texto ENCLAUSURADO dentro de um balão de fala:
-      // - Entre 2.5% e 42% de tinta estritamente enclausurada (letras isoladas dentro do balão)
-      // - Pelo menos 4 linhas horizontais com múltiplas letras
-      // - Pelo menos 20 transições totais de letras dentro do interior sólido
-      if (enclosedInkRatio < 0.025 || enclosedInkRatio > 0.42) continue;
-      if (textLikeRows < 4) continue;
-      if (totalTextTransitions < 20) continue;
+      const coreSolidity = coreSolidPixels / (maxRowSolidW * coreRows);
+      if (coreSolidity < 0.58) continue;
 
-      // 4. Dilatar 2px sobre `exterior === 0` para preservar o contorno preto nítido do balão
+      const coreAspect = maxRowSolidW / coreRows;
+      if (coreAspect > 5.5 || coreAspect < 0.45) continue;
+
+      const enclosedInkRatio = enclosedInkCount / solidCount;
+      if (enclosedInkRatio < 0.02 || enclosedInkRatio > 0.42) continue;
+      if (textLikeRows < 3) continue;
+      if (totalTextTransitions < 18) continue;
+
+      // 4. CONTAGEM DE LETRAS INDIVIDUAIS ENCLAUSURADAS:
+      //    Um balão real tem vários glifos pequenos de letra (w: 1..18px, h: 2..16px);
+      //    areia/rochas/rachaduras têm só 2 ou 3 traços longos horizontais!
+      const inkVisited = new Uint8Array(size);
+      let letterBlobCount = 0;
+
+      for (let ly = 0; ly < mh; ly++) {
+        for (let lx = 0; lx < mw; lx++) {
+          const start = ly * mw + lx;
+          if (!enclosedInkMask[start] || inkVisited[start]) continue;
+
+          let ih = 0;
+          let it = 0;
+          eq[it++] = start;
+          inkVisited[start] = 1;
+
+          let ix0 = lx;
+          let iy0 = ly;
+          let ix1 = lx;
+          let iy1 = ly;
+          let icount = 0;
+
+          while (ih < it) {
+            const cur = eq[ih++];
+            const clx = cur % mw;
+            const cly = (cur - clx) / mw;
+            icount += 1;
+            if (clx < ix0) ix0 = clx;
+            if (clx > ix1) ix1 = clx;
+            if (cly < iy0) iy0 = cly;
+            if (cly > iy1) iy1 = cly;
+
+            if (clx > 0 && enclosedInkMask[cur - 1] && !inkVisited[cur - 1]) {
+              inkVisited[cur - 1] = 1;
+              eq[it++] = cur - 1;
+            }
+            if (clx < mw - 1 && enclosedInkMask[cur + 1] && !inkVisited[cur + 1]) {
+              inkVisited[cur + 1] = 1;
+              eq[it++] = cur + 1;
+            }
+            if (cly > 0 && enclosedInkMask[cur - mw] && !inkVisited[cur - mw]) {
+              inkVisited[cur - mw] = 1;
+              eq[it++] = cur - mw;
+            }
+            if (cly < mh - 1 && enclosedInkMask[cur + mw] && !inkVisited[cur + mw]) {
+              inkVisited[cur + mw] = 1;
+              eq[it++] = cur + mw;
+            }
+          }
+
+          const lw = ix1 - ix0 + 1;
+          const lh = iy1 - iy0 + 1;
+          // Tamanho típico de uma letra ou pequeno grupo de 2 letras coladas em 480px de largura
+          if (icount >= 2 && lw <= 22 && lh >= 2 && lh <= 16 && lw / lh <= 4.5) {
+            letterBlobCount += 1;
+          }
+        }
+      }
+
+      if (letterBlobCount < 6) continue;
+
+      // 5. Dilatar 2px sobre `exterior === 0` para preservar o contorno preto nítido do balão
       const dilated = new Uint8Array(size);
       for (let ly = 0; ly < mh; ly++) {
         for (let lx = 0; lx < mw; lx++) {
