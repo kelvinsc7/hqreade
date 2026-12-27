@@ -19,7 +19,7 @@ const KEY_SAGA_OVERRIDES = "hqread_saga_status_overrides";
 const KEY_SAGA_RATINGS = "hqread_saga_rating_overrides";
 const KEY_READER_MODE = "hqread_reader_mode";
 
-export type ReaderMode = "book" | "scroll";
+export type ReaderMode = "book" | "panel" | "scroll";
 
 function isBrowser(): boolean {
   return typeof window !== "undefined";
@@ -73,7 +73,8 @@ export function saveSagasSheetId(sheetId: string): void {
 export function getSavedReaderMode(): ReaderMode {
   if (!isBrowser()) return "book";
   const val = window.localStorage.getItem(KEY_READER_MODE);
-  return val === "scroll" ? "scroll" : "book";
+  if (val === "scroll" || val === "panel") return val;
+  return "book";
 }
 
 export function saveReaderMode(mode: ReaderMode): void {

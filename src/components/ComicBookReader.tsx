@@ -8,6 +8,8 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Focus,
+  LayoutGrid,
   Loader2,
   Maximize2,
   Minimize2,
@@ -26,6 +28,7 @@ import {
   ExtractedComicPage,
   fetchWithProgress,
 } from "@/lib/comicArchive";
+import { detectPanelsFromCanvas, PanelBox } from "@/lib/panelDetector";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
   getComicRatingById,
@@ -102,11 +105,29 @@ export function ComicBookReader({
   const [userNote, setUserNote] = useState("");
   const [ratingSavedFeedback, setRatingSavedFeedback] = useState(false);
 
+  // Estado do Modo Quadros (Smart Panel / Guided View) + Duplo Toque no Balão
+  const [panels, setPanels] = useState<PanelBox[]>([
+    { x: 0, y: 0, w: 1, h: 1, index: 0 },
+  ]);
+  const [panelIndex, setPanelIndex] = useState(0);
+  const [panelFullPageView, setPanelFullPageView] = useState(false);
+  const [panelRendering, setPanelRendering] = useState(false);
+  const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
+    null
+  );
+
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const archivePagesRef = useRef<ExtractedComicPage[]>([]);
   const offlineBlobUrlRef = useRef<string | null>(null);
   const bookContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const panelCacheRef = useRef<Map<number, PanelBox[]>>(new Map());
+  const pendingLastPanelRef = useRef(false);
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
+    null
+  );
+  const lastTapRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const flipBookRef = useRef<PageFlip | null>(null);
   const pageCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const scrollCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
@@ -158,6 +179,10 @@ export function ComicBookReader({
       renderingPagesRef.current.clear();
       scrollRenderedRef.current.clear();
       scrollRenderingRef.current.clear();
+      panelCacheRef.current.clear();
+      setPanelIndex(0);
+      setPanelFullPageView(false);
+      setBubbleFocus(null);
 
       for (const page of archivePagesRef.current) {
         URL.revokeObjectURL(page.url);
@@ -663,6 +688,73 @@ export function ComicBookReader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, numPages, zoomMode, readerMode, drawPageToTargetCanvas]);
 
+  // Renderizar página em alta definição + detectar quadros no Modo Quadros (Smart Panel)
+  useEffect(() => {
+    if (
+      loading ||
+      error ||
+      numPages === 0 ||
+      zoomMode ||
+      readerMode !== "panel" ||
+      !panelCanvasRef.current
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    setPanelRendering(true);
+    setBubbleFocus(null);
+
+    async function renderAndDetectPanels() {
+      const canvas = panelCanvasRef.current;
+      if (!canvas) return;
+
+      // Renderizar com alta definição para que o zoom nos balões fique nítido
+      const highResTargetWidth = Math.min(
+        Math.max(viewport.width * 2.2, 1100),
+        1700
+      );
+      const ok = await drawPageToTargetCanvas(
+        currentPage,
+        canvas,
+        highResTargetWidth
+      );
+      if (cancelled || !ok) return;
+
+      let detected = panelCacheRef.current.get(currentPage);
+      if (!detected) {
+        detected = detectPanelsFromCanvas(canvas, {
+          isCoverPage: currentPage === 1,
+        });
+        panelCacheRef.current.set(currentPage, detected);
+      }
+
+      setPanels(detected);
+      if (pendingLastPanelRef.current) {
+        setPanelIndex(Math.max(0, detected.length - 1));
+        pendingLastPanelRef.current = false;
+      } else {
+        setPanelIndex(0);
+      }
+      setPanelRendering(false);
+    }
+
+    renderAndDetectPanels();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    loading,
+    error,
+    numPages,
+    zoomMode,
+    readerMode,
+    currentPage,
+    viewport.width,
+    drawPageToTargetCanvas,
+  ]);
+
   // Salvar progresso, renderizar janela e detectar conclusão da HQ (auto-próximo!)
   useEffect(() => {
     if (!numPages || loading) return;
@@ -773,6 +865,21 @@ export function ComicBookReader({
   }, [zoomMode, currentPage, zoomScale, source.format]);
 
   const goNext = useCallback(() => {
+    setBubbleFocus(null);
+    if (readerMode === "panel" && !zoomMode) {
+      if (panelFullPageView) {
+        setPanelFullPageView(false);
+        return;
+      }
+      if (panelIndex < panels.length - 1) {
+        setPanelIndex((i) => i + 1);
+      } else if (currentPage < numPages) {
+        pendingLastPanelRef.current = false;
+        setCurrentPage((p) => Math.min(numPages, p + 1));
+      }
+      return;
+    }
+
     if (zoomMode || readerMode === "scroll") {
       const next = Math.min(numPages, currentPage + 1);
       setCurrentPage(next);
@@ -785,9 +892,24 @@ export function ComicBookReader({
     } else {
       flipBookRef.current?.flipNext("bottom");
     }
-  }, [zoomMode, readerMode, numPages, currentPage]);
+  }, [zoomMode, readerMode, numPages, currentPage, panelFullPageView, panelIndex, panels.length]);
 
   const goPrev = useCallback(() => {
+    setBubbleFocus(null);
+    if (readerMode === "panel" && !zoomMode) {
+      if (panelFullPageView) {
+        setPanelFullPageView(false);
+        return;
+      }
+      if (panelIndex > 0) {
+        setPanelIndex((i) => i - 1);
+      } else if (currentPage > 1) {
+        pendingLastPanelRef.current = true;
+        setCurrentPage((p) => Math.max(1, p - 1));
+      }
+      return;
+    }
+
     if (zoomMode || readerMode === "scroll") {
       const prev = Math.max(1, currentPage - 1);
       setCurrentPage(prev);
@@ -800,11 +922,13 @@ export function ComicBookReader({
     } else {
       flipBookRef.current?.flipPrev("bottom");
     }
-  }, [zoomMode, readerMode, currentPage]);
+  }, [zoomMode, readerMode, currentPage, panelFullPageView, panelIndex]);
 
   const jumpToPage = useCallback(
     (targetPage: number) => {
       const clamped = Math.max(1, Math.min(numPages, targetPage));
+      pendingLastPanelRef.current = false;
+      setBubbleFocus(null);
       setCurrentPage(clamped);
       if (!zoomMode && readerMode === "book" && flipBookRef.current) {
         flipBookRef.current.turnToPage(clamped - 1);
@@ -818,11 +942,12 @@ export function ComicBookReader({
     [numPages, zoomMode, readerMode]
   );
 
-  const toggleReaderMode = () => {
-    const next: ReaderMode = readerMode === "book" ? "scroll" : "book";
-    setReaderMode(next);
+  const selectReaderMode = (nextMode: ReaderMode) => {
+    setReaderMode(nextMode);
     setZoomMode(false);
-    saveReaderMode(next);
+    setBubbleFocus(null);
+    setPanelFullPageView(false);
+    saveReaderMode(nextMode);
   };
 
   useEffect(() => {
@@ -876,7 +1001,116 @@ export function ComicBookReader({
     setTimeout(() => setRatingSavedFeedback(false), 1800);
   };
 
-  const isFinished = !loading && !error && numPages > 0 && currentPage >= numPages;
+  const isFinished =
+    !loading &&
+    !error &&
+    numPages > 0 &&
+    currentPage >= numPages &&
+    (readerMode !== "panel" || panelIndex >= panels.length - 1);
+
+  // Cálculo da câmera animada para o Modo Quadros (Smart Panel / Guided View)
+  const panelStageSize = (() => {
+    const availW = Math.max(240, viewport.width - 16);
+    const availH = Math.max(300, viewport.height - 28);
+    let h = availH;
+    let w = h * pageRatio;
+    if (w > availW) {
+      w = availW;
+      h = w / pageRatio;
+    }
+    return { w: Math.floor(w), h: Math.floor(h) };
+  })();
+
+  const activePanel =
+    panels[Math.min(panelIndex, Math.max(0, panels.length - 1))] || {
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      index: 0,
+    };
+
+  const panelCameraTransform = (() => {
+    if (panelFullPageView) {
+      return "translate3d(0px, 0px, 0px) scale(1)";
+    }
+
+    const availW = Math.max(240, viewport.width - 16);
+    const availH = Math.max(280, viewport.height - 84);
+
+    if (bubbleFocus) {
+      // Zoom extra centrado exatamente no balão tocado com duplo toque
+      const s = 2.6;
+      const dx = (0.5 - bubbleFocus.x) * panelStageSize.w * s;
+      const dy = (0.5 - bubbleFocus.y) * panelStageSize.h * s;
+      return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s})`;
+    }
+
+    const panelPixelW = activePanel.w * panelStageSize.w;
+    const panelPixelH = activePanel.h * panelStageSize.h;
+
+    const scaleX = availW / Math.max(panelPixelW, 20);
+    const scaleY = availH / Math.max(panelPixelH, 20);
+    const s = Math.max(1, Math.min(scaleX, scaleY, 3.0));
+
+    const centerX = activePanel.x + activePanel.w / 2;
+    const centerY = activePanel.y + activePanel.h / 2;
+
+    const dx = (0.5 - centerX) * panelStageSize.w * s;
+    const dy = (0.5 - centerY) * panelStageSize.h * s;
+
+    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(3)})`;
+  })();
+
+  const handlePanelPointerAction = (
+    clientX: number,
+    clientY: number,
+    rect: DOMRect
+  ) => {
+    const now = Date.now();
+    const relX = (clientX - rect.left) / Math.max(rect.width, 1);
+
+    // Detectar duplo toque -> zoom focado no balão exato!
+    if (
+      lastTapRef.current &&
+      now - lastTapRef.current.time < 300 &&
+      Math.hypot(clientX - lastTapRef.current.x, clientY - lastTapRef.current.y) < 40
+    ) {
+      lastTapRef.current = null;
+      if (bubbleFocus) {
+        setBubbleFocus(null);
+      } else {
+        // Mapear ponto clicado para coordenadas relativas da página
+        const nx = Math.max(
+          0.08,
+          Math.min(0.92, activePanel.x + activePanel.w * relX)
+        );
+        const relY = (clientY - rect.top) / Math.max(rect.height, 1);
+        const ny = Math.max(
+          0.08,
+          Math.min(0.92, activePanel.y + activePanel.h * relY)
+        );
+        setBubbleFocus({ x: nx, y: ny });
+      }
+      return;
+    }
+
+    lastTapRef.current = { x: clientX, y: clientY, time: now };
+
+    if (bubbleFocus) {
+      setBubbleFocus(null);
+      return;
+    }
+
+    // Toque simples: esquerda (28%) -> quadro anterior, direita (28%) -> próximo quadro, centro -> HUD
+    if (relX < 0.28) {
+      goPrev();
+    } else if (relX > 0.72) {
+      goNext();
+    } else {
+      setShowHud((h) => !h);
+    }
+  };
 
   return (
     <div
@@ -937,28 +1171,45 @@ export function ComicBookReader({
             <span>{userScore !== null ? `${userScore}/10` : "Nota"}</span>
           </button>
 
-          {/* Alternar Livro 3D / Scroll contínuo */}
-          <button
-            onClick={toggleReaderMode}
-            className="flex items-center gap-1.5 px-2.5 h-9 rounded-full text-xs font-medium bg-zinc-900/90 border border-zinc-700/70 text-zinc-200 active:scale-95 transition"
-            title={
-              readerMode === "book"
-                ? "Mudar para Leitura Contínua (Scroll)"
-                : "Mudar para Modo Livro 3D"
-            }
-          >
-            {readerMode === "book" ? (
-              <>
-                <ScrollText className="w-4 h-4 text-red-400" />
-                <span className="hidden sm:inline">Contínuo</span>
-              </>
-            ) : (
-              <>
-                <BookOpen className="w-4 h-4 text-red-400" />
-                <span className="hidden sm:inline">Livro 3D</span>
-              </>
-            )}
-          </button>
+          {/* Seletor de modo: Livro 3D | Quadros (Balões) | Contínuo */}
+          <div className="inline-flex items-center p-0.5 rounded-full bg-zinc-900/95 border border-zinc-700/70">
+            <button
+              onClick={() => selectReaderMode("book")}
+              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+                readerMode === "book" && !zoomMode
+                  ? "bg-red-600 text-white shadow"
+                  : "text-zinc-300 hover:text-white"
+              }`}
+              title="Modo Livro 3D"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Livro</span>
+            </button>
+            <button
+              onClick={() => selectReaderMode("panel")}
+              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+                readerMode === "panel" && !zoomMode
+                  ? "bg-red-600 text-white shadow"
+                  : "text-zinc-300 hover:text-white"
+              }`}
+              title="Modo Quadros — zoom automático quadro a quadro na ordem de leitura"
+            >
+              <Focus className="w-3.5 h-3.5" />
+              <span>Quadros</span>
+            </button>
+            <button
+              onClick={() => selectReaderMode("scroll")}
+              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[11px] font-semibold transition ${
+                readerMode === "scroll" && !zoomMode
+                  ? "bg-red-600 text-white shadow"
+                  : "text-zinc-300 hover:text-white"
+              }`}
+              title="Modo Contínuo (Scroll)"
+            >
+              <ScrollText className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Scroll</span>
+            </button>
+          </div>
 
           {/* Modo Zoom */}
           <button
@@ -1055,7 +1306,119 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* MODO 2: Leitura Contínua (Scroll vertical) */}
+        {/* MODO 2: Quadros / Smart Panel (Zoom automático quadro a quadro na ordem de leitura) */}
+        {!loading && !error && !zoomMode && readerMode === "panel" && (
+          <div
+            className="relative w-full h-full flex items-center justify-center overflow-hidden bg-black touch-none"
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (t) {
+                touchStartRef.current = {
+                  x: t.clientX,
+                  y: t.clientY,
+                  time: Date.now(),
+                };
+              }
+            }}
+            onTouchEnd={(e) => {
+              const start = touchStartRef.current;
+              const t = e.changedTouches[0];
+              touchStartRef.current = null;
+              if (!start || !t) return;
+
+              const dx = t.clientX - start.x;
+              const dy = t.clientY - start.y;
+              if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                if (dx < 0) goNext();
+                else goPrev();
+              }
+            }}
+            onClick={(e) => {
+              if (panelFullPageView) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              handlePanelPointerAction(e.clientX, e.clientY, rect);
+            }}
+          >
+            <div
+              style={{
+                width: `${panelStageSize.w}px`,
+                height: `${panelStageSize.h}px`,
+                transform: panelCameraTransform,
+                transition: "transform 360ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+              className="relative shrink-0 will-change-transform"
+            >
+              <canvas
+                ref={panelCanvasRef}
+                className="w-full h-full block object-contain rounded-sm shadow-2xl"
+              />
+
+              {/* Sobreposição interativa na visão "Página inteira" para escolher qualquer quadro */}
+              {panelFullPageView &&
+                panels.map((box, idx) => (
+                  <button
+                    key={idx}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPanelIndex(idx);
+                      setPanelFullPageView(false);
+                    }}
+                    style={{
+                      left: `${box.x * 100}%`,
+                      top: `${box.y * 100}%`,
+                      width: `${box.w * 100}%`,
+                      height: `${box.h * 100}%`,
+                    }}
+                    className={`absolute border-2 rounded transition flex items-start justify-start p-1 ${
+                      idx === panelIndex
+                        ? "border-red-500 bg-red-500/15"
+                        : "border-amber-400/75 bg-amber-400/10 hover:bg-amber-400/20"
+                    }`}
+                  >
+                    <span className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[11px] font-extrabold shadow">
+                      {idx + 1}
+                    </span>
+                  </button>
+                ))}
+            </div>
+
+            {panelRendering && (
+              <div className="fixed inset-0 z-20 flex items-center justify-center pointer-events-none">
+                <Loader2 className="w-8 h-8 text-red-500 animate-spin" />
+              </div>
+            )}
+
+            {/* Indicador flutuante de Quadro atual + botão Página Inteira */}
+            <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2">
+              <span className="px-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-zinc-200">
+                {bubbleFocus
+                  ? "Zoom no balão • toque para voltar"
+                  : panelFullPageView
+                    ? `Toque em um quadro (1–${panels.length})`
+                    : `Quadro ${panelIndex + 1} de ${panels.length} • Pág. ${currentPage}`}
+              </span>
+
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBubbleFocus(null);
+                  setPanelFullPageView((v) => !v);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold backdrop-blur-md transition active:scale-95 ${
+                  panelFullPageView
+                    ? "bg-red-600 border-red-500 text-white"
+                    : "bg-black/75 border-white/15 text-zinc-200"
+                }`}
+                title="Ver página inteira e escolher quadro"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>{panelFullPageView ? "Voltar ao quadro" : "Página inteira"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* MODO 3: Leitura Contínua (Scroll vertical) */}
         {!loading && !error && !zoomMode && readerMode === "scroll" && (
           <div
             ref={scrollContainerRef}
@@ -1328,7 +1691,9 @@ export function ComicBookReader({
                 <span>
                   {readerMode === "book"
                     ? "Arraste o canto ou toque nas bordas"
-                    : "Role para baixo • Toque para ocultar"}
+                    : readerMode === "panel"
+                      ? `Quadro ${panelIndex + 1}/${panels.length} • Deslize ou dê duplo toque no balão`
+                      : "Role para baixo • Toque para ocultar"}
                 </span>
                 <button
                   onClick={() => setShowHud(false)}
