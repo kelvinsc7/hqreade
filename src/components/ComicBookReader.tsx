@@ -40,10 +40,13 @@ import {
 import type { PanelBox } from "@/lib/panelDetector";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
+  getCachedAiBubblePageNumbers,
+  getCachedAiBubbles,
   getComicRatingById,
   getSavedReaderMode,
   markComicCompletedAndQueueNext,
   ReaderMode,
+  saveCachedAiBubbles,
   saveComicRating,
   saveReaderMode,
   saveReadingProgress,
@@ -126,6 +129,10 @@ export function ComicBookReader({
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
   const [bubbleListOpen, setBubbleListOpen] = useState(false);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const [aiPreloadProgress, setAiPreloadProgress] = useState<{
+    done: number;
+    total: number;
+  }>({ done: 0, total: 0 });
   const [crispTextMode, setCrispTextMode] = useState(true);
   const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
@@ -143,6 +150,12 @@ export function ComicBookReader({
   const detectionCacheRef = useRef<
     Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
+  const aiBubblesCacheRef = useRef<Map<string, BubbleBox[]>>(new Map());
+  const inFlightAiRef = useRef<Map<string, Promise<BubbleBox[] | null>>>(
+    new Map()
+  );
+  const aiAuthFailedRef = useRef(false);
+  const currentPageRef = useRef(currentPage);
   const pendingLastStepRef = useRef(false);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null
@@ -715,6 +728,231 @@ export function ComicBookReader({
   const isGuidedMode = readerMode === "panel" || readerMode === "bubble";
 
   useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
+
+  // Helper centralizado de análise de balões via Gemini Vision (com cache persistente + deduplicação + timeout)
+  const analyzePageBubblesWithAi = useCallback(
+    async (
+      pageNumber: number,
+      translatePt: boolean,
+      sourceCanvas?: HTMLCanvasElement | null
+    ): Promise<BubbleBox[] | null> => {
+      if (pageNumber <= 1 || aiAuthFailedRef.current) return null;
+
+      const aiKey = `${source.id}:${pageNumber}:${translatePt ? "pt" : "orig"}`;
+
+      const memHit = aiBubblesCacheRef.current.get(aiKey);
+      if (memHit) return memHit;
+
+      const diskHit = getCachedAiBubbles(source.id, pageNumber, translatePt);
+      if (diskHit) {
+        const mapped: BubbleBox[] = diskHit.map((b, idx) => ({
+          ...b,
+          index: idx,
+          panelIndex: 0,
+          source: "ai" as const,
+        }));
+        aiBubblesCacheRef.current.set(aiKey, mapped);
+        return mapped;
+      }
+
+      const existingPromise = inFlightAiRef.current.get(aiKey);
+      if (existingPromise) {
+        return existingPromise;
+      }
+
+      const runPromise = (async (): Promise<BubbleBox[] | null> => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+        try {
+          let workCanvas = sourceCanvas || null;
+          if (!workCanvas || workCanvas.width < 32 || workCanvas.height < 32) {
+            workCanvas = document.createElement("canvas");
+            const rendered = await drawPageToTargetCanvas(
+              pageNumber,
+              workCanvas,
+              820
+            );
+            if (!rendered) return null;
+          }
+
+          // Gerar JPEG leve (~820px) para envio ultra-rápido à IA
+          const aiScale = Math.min(1, 820 / Math.max(workCanvas.width, 1));
+          const aiCanvas = document.createElement("canvas");
+          aiCanvas.width = Math.max(64, Math.floor(workCanvas.width * aiScale));
+          aiCanvas.height = Math.max(
+            64,
+            Math.floor(workCanvas.height * aiScale)
+          );
+          const aiCtx = aiCanvas.getContext("2d");
+          aiCtx?.drawImage(
+            workCanvas,
+            0,
+            0,
+            aiCanvas.width,
+            aiCanvas.height
+          );
+
+          const dataUrl = aiCanvas.toDataURL("image/jpeg", 0.78);
+          const imageBase64 = dataUrl.split(",")[1] || "";
+          if (imageBase64.length < 100) return null;
+
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+          };
+          if (geminiApiKey) {
+            headers["x-gemini-api-key"] = geminiApiKey;
+          }
+
+          const aiRes = await fetch("/api/ai/bubbles", {
+            method: "POST",
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+              imageBase64,
+              mimeType: "image/jpeg",
+              translateToPt: translatePt,
+            }),
+          });
+
+          if (
+            aiRes.status === 400 ||
+            aiRes.status === 401 ||
+            aiRes.status === 403
+          ) {
+            aiAuthFailedRef.current = true;
+            return null;
+          }
+
+          if (!aiRes.ok) {
+            return null;
+          }
+
+          const json = (await aiRes.json()) as {
+            bubbles?: {
+              x: number;
+              y: number;
+              w: number;
+              h: number;
+              text: string;
+              kind?: "speech" | "thought" | "narration" | "shout";
+              index: number;
+            }[];
+          };
+
+          if (!Array.isArray(json.bubbles)) return null;
+
+          const mapped: BubbleBox[] = json.bubbles.map((b, idx) => ({
+            ...b,
+            index: idx,
+            panelIndex: 0,
+            source: "ai" as const,
+          }));
+
+          aiBubblesCacheRef.current.set(aiKey, mapped);
+          saveCachedAiBubbles(source.id, pageNumber, translatePt, json.bubbles);
+          return mapped;
+        } catch (err) {
+          console.warn(
+            `IA balões pág ${pageNumber} (fallback local):`,
+            err instanceof Error ? err.message : err
+          );
+          return null;
+        } finally {
+          clearTimeout(timeoutId);
+          inFlightAiRef.current.delete(aiKey);
+        }
+      })();
+
+      inFlightAiRef.current.set(aiKey, runPromise);
+      return runPromise;
+    },
+    [source.id, geminiApiKey, drawPageToTargetCanvas]
+  );
+
+  // Pré-análise automática de TODA a HQ em segundo plano assim que o arquivo abre!
+  useEffect(() => {
+    if (loading || error || numPages <= 1) return;
+
+    aiAuthFailedRef.current = false;
+    let cancelled = false;
+    const totalAnalyzable = numPages - 1; // Páginas 2..numPages (pág 1 é capa)
+
+    // Hidratar progresso inicial a partir do cache persistente
+    const alreadyCachedPages = new Set(
+      getCachedAiBubblePageNumbers(source.id, translateToPt).filter(
+        (p) => p >= 2 && p <= numPages
+      )
+    );
+    setAiPreloadProgress({
+      done: alreadyCachedPages.size,
+      total: totalAnalyzable,
+    });
+
+    if (alreadyCachedPages.size >= totalAnalyzable) {
+      return;
+    }
+
+    // Ordenar fila a partir da página atual para frente, depois voltando às anteriores
+    const startPage = Math.max(2, Math.min(currentPageRef.current, numPages));
+    const queue: number[] = [];
+    for (let p = startPage; p <= numPages; p++) {
+      if (!alreadyCachedPages.has(p)) queue.push(p);
+    }
+    for (let p = 2; p < startPage; p++) {
+      if (!alreadyCachedPages.has(p)) queue.push(p);
+    }
+
+    const CONCURRENCY = 2;
+    let cursor = 0;
+
+    async function worker() {
+      while (!cancelled && !aiAuthFailedRef.current) {
+        const idx = cursor++;
+        if (idx >= queue.length) break;
+        const pageNum = queue[idx];
+
+        const res = await analyzePageBubblesWithAi(pageNum, translateToPt);
+        if (cancelled) break;
+
+        if (res !== null) {
+          alreadyCachedPages.add(pageNum);
+          setAiPreloadProgress({
+            done: alreadyCachedPages.size,
+            total: totalAnalyzable,
+          });
+        }
+
+        // Pequena pausa para manter a UI 60fps e respeitar limites da API
+        await new Promise((r) => setTimeout(r, res !== null ? 180 : 900));
+      }
+    }
+
+    // Aguardar 350ms para priorizar a renderização inicial da página visível
+    const startTimer = setTimeout(() => {
+      if (cancelled) return;
+      for (let i = 0; i < CONCURRENCY; i++) {
+        worker();
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(startTimer);
+    };
+  }, [
+    loading,
+    error,
+    numPages,
+    source.id,
+    translateToPt,
+    geminiApiKey,
+    analyzePageBubblesWithAi,
+  ]);
+
+  useEffect(() => {
     if (
       loading ||
       error ||
@@ -755,65 +993,31 @@ export function ComicBookReader({
           isCoverPage: currentPage === 1,
         });
 
-        // No Modo Balões (exceto capa), usar Gemini Vision IA para 100% precisão + ordem + texto nítido!
+        // No Modo Balões (exceto capa), usar Gemini Vision IA (instantâneo se já pré-carregado!)
         if (readerMode === "bubble" && currentPage > 1) {
+          const aiKey = `${source.id}:${currentPage}:${translateToPt ? "pt" : "orig"}`;
+          const alreadyReady =
+            aiBubblesCacheRef.current.has(aiKey) ||
+            getCachedAiBubbles(source.id, currentPage, translateToPt) !== null;
+
           setPanelRendering(false);
-          setAiAnalyzing(true);
+          if (!alreadyReady) {
+            setAiAnalyzing(true);
+          }
+
           try {
-            // Gerar JPEG leve (~900px) para envio rápido à IA
-            const aiScale = Math.min(1, 900 / Math.max(canvas.width, 1));
-            const aiCanvas = document.createElement("canvas");
-            aiCanvas.width = Math.max(64, Math.floor(canvas.width * aiScale));
-            aiCanvas.height = Math.max(64, Math.floor(canvas.height * aiScale));
-            const aiCtx = aiCanvas.getContext("2d");
-            aiCtx?.drawImage(canvas, 0, 0, aiCanvas.width, aiCanvas.height);
+            const aiBubbles = await analyzePageBubblesWithAi(
+              currentPage,
+              translateToPt,
+              canvas
+            );
 
-            const dataUrl = aiCanvas.toDataURL("image/jpeg", 0.8);
-            const imageBase64 = dataUrl.split(",")[1] || "";
-
-            const headers: Record<string, string> = {
-              "Content-Type": "application/json",
-            };
-            if (geminiApiKey) {
-              headers["x-gemini-api-key"] = geminiApiKey;
-            }
-
-            const aiRes = await fetch("/api/ai/bubbles", {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                imageBase64,
-                mimeType: "image/jpeg",
-                translateToPt,
-              }),
-            });
-
-            if (aiRes.ok) {
-              const json = (await aiRes.json()) as {
-                bubbles?: {
-                  x: number;
-                  y: number;
-                  w: number;
-                  h: number;
-                  text: string;
-                  kind?: "speech" | "thought" | "narration" | "shout";
-                  index: number;
-                }[];
+            if (!cancelled && aiBubbles) {
+              cached = {
+                panels: localRes.panels,
+                bubbles: aiBubbles,
               };
-              if (Array.isArray(json.bubbles)) {
-                cached = {
-                  panels: localRes.panels,
-                  bubbles: json.bubbles.map((b, idx) => ({
-                    ...b,
-                    index: idx,
-                    panelIndex: 0,
-                    source: "ai" as const,
-                  })),
-                };
-              }
             }
-          } catch (err) {
-            console.warn("Fallback para detector local de balões:", err);
           } finally {
             if (!cancelled) setAiAnalyzing(false);
           }
@@ -822,7 +1026,10 @@ export function ComicBookReader({
         if (!cached) {
           cached = {
             panels: localRes.panels,
-            bubbles: localRes.bubbles.map((b) => ({ ...b, source: "local" as const })),
+            bubbles: localRes.bubbles.map((b) => ({
+              ...b,
+              source: "local" as const,
+            })),
           };
         }
 
@@ -849,6 +1056,7 @@ export function ComicBookReader({
 
     return () => {
       cancelled = true;
+      setAiAnalyzing(false);
     };
   }, [
     loading,
@@ -859,9 +1067,11 @@ export function ComicBookReader({
     readerMode,
     translateToPt,
     geminiApiKey,
+    source.id,
     currentPage,
     viewport.width,
     drawPageToTargetCanvas,
+    analyzePageBubblesWithAi,
   ]);
 
   // Salvar progresso, renderizar janela e detectar conclusão da HQ (auto-próximo!)
@@ -1769,6 +1979,30 @@ export function ComicBookReader({
                   `Página inteira • Pág. ${currentPage}`
                 )}
               </span>
+
+              {readerMode === "bubble" && aiPreloadProgress.total > 0 && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-semibold backdrop-blur-md ${
+                    aiPreloadProgress.done >= aiPreloadProgress.total
+                      ? "bg-emerald-950/80 border-emerald-500/35 text-emerald-300"
+                      : "bg-black/80 border-amber-500/30 text-amber-300"
+                  }`}
+                  title="Pré-análise inteligente dos balões de toda a HQ em segundo plano"
+                >
+                  <Sparkles
+                    className={`w-3 h-3 ${
+                      aiPreloadProgress.done < aiPreloadProgress.total
+                        ? "animate-pulse"
+                        : ""
+                    }`}
+                  />
+                  <span>
+                    {aiPreloadProgress.done >= aiPreloadProgress.total
+                      ? `HQ pronta (${aiPreloadProgress.total}/${aiPreloadProgress.total})`
+                      : `IA ${aiPreloadProgress.done}/${aiPreloadProgress.total} págs`}
+                  </span>
+                </span>
+              )}
 
               {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
                 <button

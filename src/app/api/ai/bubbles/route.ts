@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 
-const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const GEMINI_MODELS: { id: string; timeoutMs: number }[] = [
+  { id: "gemini-flash-lite-latest", timeoutMs: 7000 },
+  { id: "gemini-3.5-flash-lite", timeoutMs: 7000 },
+  { id: "gemini-3.1-flash-lite", timeoutMs: 7000 },
+  { id: "gemini-3.5-flash", timeoutMs: 12000 },
+];
 
 export type AiBubbleKind = "speech" | "thought" | "narration" | "shout";
 
@@ -65,116 +70,166 @@ export async function POST(request: NextRequest) {
       "6. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty bubbles array.",
     ].join("\n");
 
-    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const geminiRes = await fetch(geminiUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: prompt },
-              {
-                inlineData: {
-                  mimeType,
-                  data: body.imageBase64,
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: "OBJECT",
-            properties: {
-              bubbles: {
-                type: "ARRAY",
-                items: {
-                  type: "OBJECT",
-                  properties: {
-                    box_2d: {
-                      type: "ARRAY",
-                      items: { type: "INTEGER" },
-                      description: "[ymin, xmin, ymax, xmax] normalized 0-1000",
-                    },
-                    text: { type: "STRING" },
-                    kind: {
-                      type: "STRING",
-                      enum: ["speech", "thought", "narration", "shout"],
-                    },
-                  },
-                  required: ["box_2d", "text", "kind"],
-                },
+    const requestPayload = JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                mimeType,
+                data: body.imageBase64,
               },
             },
-            required: ["bubbles"],
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          properties: {
+            bubbles: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  box_2d: {
+                    type: "ARRAY",
+                    items: { type: "INTEGER" },
+                    description: "[ymin, xmin, ymax, xmax] normalized 0-1000",
+                  },
+                  text: { type: "STRING" },
+                  kind: {
+                    type: "STRING",
+                    enum: ["speech", "thought", "narration", "shout"],
+                  },
+                },
+                required: ["box_2d", "text", "kind"],
+              },
+            },
           },
+          required: ["bubbles"],
         },
-      }),
+      },
     });
 
-    if (!geminiRes.ok) {
-      const errText = await geminiRes.text().catch(() => "");
-      console.error("Gemini API error:", geminiRes.status, errText.slice(0, 300));
-      return NextResponse.json(
-        {
-          code: "GEMINI_ERROR",
-          error: `Erro na API Gemini (${geminiRes.status}).`,
-        },
-        { status: geminiRes.status }
-      );
+    let lastStatus = 503;
+    let lastErrorMessage = "Modelos Gemini temporariamente indisponíveis.";
+
+    for (const model of GEMINI_MODELS) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), model.timeoutMs);
+
+      try {
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const geminiRes = await fetch(geminiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: requestPayload,
+        });
+
+        clearTimeout(timer);
+
+        if (!geminiRes.ok) {
+          lastStatus = geminiRes.status;
+          const errText = await geminiRes.text().catch(() => "");
+          console.warn(
+            `Gemini ${model.id} HTTP ${geminiRes.status}:`,
+            errText.slice(0, 180)
+          );
+
+          // Chave inválida ou requisição malformada — não adianta tentar outro modelo
+          if (
+            geminiRes.status === 400 ||
+            geminiRes.status === 401 ||
+            geminiRes.status === 403
+          ) {
+            return NextResponse.json(
+              {
+                code: "GEMINI_AUTH_ERROR",
+                error: `Erro na API Gemini (${geminiRes.status}). Verifique sua chave.`,
+              },
+              { status: geminiRes.status }
+            );
+          }
+
+          lastErrorMessage = `Gemini ${model.id} retornou ${geminiRes.status}.`;
+          continue;
+        }
+
+        const data = (await geminiRes.json()) as {
+          candidates?: {
+            content?: { parts?: { text?: string }[] };
+          }[];
+        };
+
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+        const parsed = JSON.parse(rawText) as {
+          bubbles?: {
+            box_2d?: number[];
+            text?: string;
+            kind?: AiBubbleKind;
+          }[];
+        };
+
+        const bubbles: AiBubbleResult[] = [];
+        for (const item of parsed.bubbles || []) {
+          const box = item.box_2d;
+          const text = (item.text || "").trim();
+          if (!Array.isArray(box) || box.length !== 4 || !text) continue;
+
+          const ymin = Math.max(0, Math.min(1000, Number(box[0]))) / 1000;
+          const xmin = Math.max(0, Math.min(1000, Number(box[1]))) / 1000;
+          const ymax = Math.max(0, Math.min(1000, Number(box[2]))) / 1000;
+          const xmax = Math.max(0, Math.min(1000, Number(box[3]))) / 1000;
+
+          const w = Math.max(0.04, xmax - xmin);
+          const h = Math.max(0.025, ymax - ymin);
+          if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
+
+          bubbles.push({
+            x: xmin,
+            y: ymin,
+            w,
+            h,
+            text,
+            kind: item.kind || "speech",
+            index: bubbles.length,
+          });
+        }
+
+        return NextResponse.json({
+          bubbles,
+          model: model.id,
+          source: "ai",
+        });
+      } catch (attemptErr) {
+        clearTimeout(timer);
+        const isTimeout =
+          attemptErr instanceof Error && attemptErr.name === "AbortError";
+        console.warn(
+          `Gemini ${model.id} ${isTimeout ? "timeout" : "falhou"}:`,
+          attemptErr instanceof Error ? attemptErr.message : attemptErr
+        );
+        lastStatus = isTimeout ? 504 : 503;
+        lastErrorMessage = isTimeout
+          ? `Timeout em ${model.id}`
+          : "Falha temporária na API Gemini.";
+      }
     }
 
-    const data = (await geminiRes.json()) as {
-      candidates?: {
-        content?: { parts?: { text?: string }[] };
-      }[];
-    };
-
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    const parsed = JSON.parse(rawText) as {
-      bubbles?: {
-        box_2d?: number[];
-        text?: string;
-        kind?: AiBubbleKind;
-      }[];
-    };
-
-    const bubbles: AiBubbleResult[] = [];
-    for (const item of parsed.bubbles || []) {
-      const box = item.box_2d;
-      const text = (item.text || "").trim();
-      if (!Array.isArray(box) || box.length !== 4 || !text) continue;
-
-      const ymin = Math.max(0, Math.min(1000, Number(box[0]))) / 1000;
-      const xmin = Math.max(0, Math.min(1000, Number(box[1]))) / 1000;
-      const ymax = Math.max(0, Math.min(1000, Number(box[2]))) / 1000;
-      const xmax = Math.max(0, Math.min(1000, Number(box[3]))) / 1000;
-
-      const w = Math.max(0.04, xmax - xmin);
-      const h = Math.max(0.025, ymax - ymin);
-      if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
-
-      bubbles.push({
-        x: xmin,
-        y: ymin,
-        w,
-        h,
-        text,
-        kind: item.kind || "speech",
-        index: bubbles.length,
-      });
-    }
-
-    return NextResponse.json({
-      bubbles,
-      model: GEMINI_MODEL,
-      source: "ai",
-    });
+    return NextResponse.json(
+      {
+        code: "GEMINI_UNAVAILABLE",
+        error: lastErrorMessage,
+      },
+      { status: lastStatus }
+    );
   } catch (err) {
     console.error("Erro na rota /api/ai/bubbles:", err);
     return NextResponse.json(

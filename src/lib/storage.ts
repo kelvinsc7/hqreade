@@ -381,3 +381,105 @@ export function clearSagaRatingOverrides(fileId: string): void {
   if (!isBrowser()) return;
   window.localStorage.removeItem(`${KEY_SAGA_RATINGS}:${fileId}`);
 }
+
+/* ==================== CACHE PERSISTENTE DE BALÕES IA ==================== */
+
+const KEY_AI_BUBBLES_INDEX = "hqread_ai_bubbles_index_v1";
+const KEY_AI_BUBBLES_PREFIX = "hqread_ai_bubbles_v1:";
+const MAX_CACHED_AI_COMICS = 12;
+
+export interface CachedAiBubble {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  kind?: "speech" | "thought" | "narration" | "shout";
+  index: number;
+}
+
+function getAiCacheBucketKey(comicId: string, translateToPt: boolean): string {
+  return `${comicId}:${translateToPt ? "pt" : "orig"}`;
+}
+
+function loadComicAiBubbleMap(
+  comicId: string,
+  translateToPt: boolean
+): Record<string, CachedAiBubble[]> {
+  if (!isBrowser()) return {};
+  try {
+    const raw = window.localStorage.getItem(
+      `${KEY_AI_BUBBLES_PREFIX}${getAiCacheBucketKey(comicId, translateToPt)}`
+    );
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, CachedAiBubble[]>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getCachedAiBubbles(
+  comicId: string,
+  pageNumber: number,
+  translateToPt: boolean
+): CachedAiBubble[] | null {
+  const map = loadComicAiBubbleMap(comicId, translateToPt);
+  const entry = map[String(pageNumber)];
+  return Array.isArray(entry) ? entry : null;
+}
+
+export function getCachedAiBubblePageNumbers(
+  comicId: string,
+  translateToPt: boolean
+): number[] {
+  const map = loadComicAiBubbleMap(comicId, translateToPt);
+  return Object.keys(map)
+    .map((k) => Number(k))
+    .filter((n) => Number.isFinite(n) && n > 0);
+}
+
+export function saveCachedAiBubbles(
+  comicId: string,
+  pageNumber: number,
+  translateToPt: boolean,
+  bubbles: CachedAiBubble[]
+): void {
+  if (!isBrowser()) return;
+  const bucketKey = getAiCacheBucketKey(comicId, translateToPt);
+  const storageKey = `${KEY_AI_BUBBLES_PREFIX}${bucketKey}`;
+
+  try {
+    const map = loadComicAiBubbleMap(comicId, translateToPt);
+    map[String(pageNumber)] = bubbles;
+    window.localStorage.setItem(storageKey, JSON.stringify(map));
+
+    // LRU: manter no máximo os últimos 12 quadrinhos em cache
+    const idxRaw = window.localStorage.getItem(KEY_AI_BUBBLES_INDEX);
+    const prevIdx: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+    const nextIdx = [bucketKey, ...prevIdx.filter((k) => k !== bucketKey)];
+    while (nextIdx.length > MAX_CACHED_AI_COMICS) {
+      const evicted = nextIdx.pop();
+      if (evicted) {
+        window.localStorage.removeItem(`${KEY_AI_BUBBLES_PREFIX}${evicted}`);
+      }
+    }
+    window.localStorage.setItem(KEY_AI_BUBBLES_INDEX, JSON.stringify(nextIdx));
+  } catch {
+    // Se estourar quota do localStorage, limpar o item mais antigo
+    try {
+      const idxRaw = window.localStorage.getItem(KEY_AI_BUBBLES_INDEX);
+      const prevIdx: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+      const oldest = prevIdx.pop();
+      if (oldest) {
+        window.localStorage.removeItem(`${KEY_AI_BUBBLES_PREFIX}${oldest}`);
+        window.localStorage.setItem(
+          KEY_AI_BUBBLES_INDEX,
+          JSON.stringify(prevIdx)
+        );
+      }
+    } catch {
+      // Ignore
+    }
+  }
+}
