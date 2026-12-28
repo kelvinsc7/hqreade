@@ -39,9 +39,14 @@ import {
 } from "@/lib/comicArchive";
 import {
   BubbleBox,
+  BubbleShape,
   detectSpeechBubblesFromCanvas,
 } from "@/lib/bubbleDetector";
 import type { PanelBox } from "@/lib/panelDetector";
+import {
+  CharacterScannerModal,
+  CharacterScanResult,
+} from "@/components/CharacterScannerModal";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
   getCachedAiPage,
@@ -98,6 +103,32 @@ function loadImageElement(url: string): Promise<HTMLImageElement> {
   });
 }
 
+function getBubbleShapeClasses(bubble: BubbleBox): string {
+  const shape: BubbleShape =
+    bubble.shape ||
+    (bubble.kind === "narration"
+      ? "caption"
+      : bubble.kind === "thought"
+        ? "cloud"
+        : bubble.kind === "shout"
+          ? "burst"
+          : "oval");
+
+  switch (shape) {
+    case "caption":
+      return "rounded-sm bg-amber-100/95 text-zinc-950 border-2 border-zinc-950 font-semibold shadow-lg";
+    case "cloud":
+      return "rounded-[34px] bg-white/95 text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium shadow-lg";
+    case "burst":
+      return "rounded-2xl bg-white/95 text-zinc-950 border-[3px] border-red-600 font-black uppercase shadow-lg";
+    case "rounded_rect":
+      return "rounded-xl bg-white/95 text-zinc-950 border-2 border-zinc-950 font-bold uppercase shadow-lg";
+    case "oval":
+    default:
+      return "rounded-[48%_48%_48%_48%/44%_44%_44%_44%] bg-white/95 text-zinc-950 border-2 border-zinc-950 font-bold uppercase shadow-lg";
+  }
+}
+
 export function ComicBookReader({
   source,
   initialPage = 1,
@@ -126,12 +157,9 @@ export function ComicBookReader({
   const [userNote, setUserNote] = useState("");
   const [ratingSavedFeedback, setRatingSavedFeedback] = useState(false);
 
-  // Enciclopédia "Quem é esse?" (sem spoilers) + Resumo IA ao finalizar HQ
+  // Scanner de Personagens ("Quem é?" — Raio-X + Elenco + Ficha Técnica) + Resumo IA
   const [askAiOpen, setAskAiOpen] = useState(false);
-  const [askAiInput, setAskAiInput] = useState("");
-  const [askAiLoading, setAskAiLoading] = useState(false);
-  const [askAiAnswer, setAskAiAnswer] = useState<string | null>(null);
-  const [askAiError, setAskAiError] = useState<string | null>(null);
+  const [scanPageDataUrl, setScanPageDataUrl] = useState<string | null>(null);
   const [comicSummary, setComicSummary] = useState<SavedComicSummary | null>(
     null
   );
@@ -187,6 +215,9 @@ export function ComicBookReader({
   const aiPageCacheRef = useRef<
     Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
+  const characterScanCacheRef = useRef<Map<string, CharacterScanResult>>(
+    new Map()
+  );
   const inFlightAiRef = useRef<
     Map<string, Promise<{ bubbles: BubbleBox[]; panels: PanelBox[] } | null>>
   >(new Map());
@@ -890,6 +921,8 @@ export function ComicBookReader({
               h: number;
               text: string;
               kind?: "speech" | "thought" | "narration" | "shout";
+              shape?: BubbleShape;
+              tailPoint?: { x: number; y: number };
               index: number;
             }[];
           };
@@ -1486,59 +1519,24 @@ export function ComicBookReader({
     setSummaryError(null);
   }, [source.id]);
 
-  // Perguntar à IA sobre a página atual ("Quem é esse?" — sem spoilers!)
-  const handleAskPageAi = useCallback(
-    async (questionText: string) => {
-      const q = questionText.trim();
-      if (!q || askAiLoading) return;
-      setAskAiLoading(true);
-      setAskAiError(null);
-      setAskAiAnswer(null);
-
-      try {
-        const offCanvas = document.createElement("canvas");
-        const rendered = await drawPageToTargetCanvas(
-          currentPage,
-          offCanvas,
-          780
-        );
-        if (!rendered) {
-          setAskAiError("Não foi possível capturar a página atual.");
-          return;
-        }
-        const imageBase64 =
-          offCanvas.toDataURL("image/jpeg", 0.78).split(",")[1] || "";
-
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-        };
-        if (geminiApiKey) headers["x-gemini-api-key"] = geminiApiKey;
-
-        const res = await fetch("/api/ai/ask-page", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            imageBase64,
-            mimeType: "image/jpeg",
-            comicTitle: source.title,
-            pageNumber: currentPage,
-            question: q,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setAskAiError(data.error || "Erro ao consultar IA.");
-          return;
-        }
-        setAskAiAnswer(data.answer || "Sem resposta.");
-      } catch {
-        setAskAiError("Falha de conexão ao consultar a IA.");
-      } finally {
-        setAskAiLoading(false);
+  // Abrir Scanner de Personagens ("Quem é?" — Raio-X visual + Página de Elenco + Ficha Técnica)
+  const handleOpenCharacterScanner = useCallback(async () => {
+    setRatingModalOpen(false);
+    if (askAiOpen) {
+      setAskAiOpen(false);
+      return;
+    }
+    try {
+      const offCanvas = document.createElement("canvas");
+      const rendered = await drawPageToTargetCanvas(currentPage, offCanvas, 780);
+      if (rendered) {
+        setScanPageDataUrl(offCanvas.toDataURL("image/jpeg", 0.8));
+        setAskAiOpen(true);
       }
-    },
-    [askAiLoading, currentPage, drawPageToTargetCanvas, geminiApiKey, source.title]
-  );
+    } catch {
+      // Ignore
+    }
+  }, [askAiOpen, currentPage, drawPageToTargetCanvas]);
 
   // Gerar e salvar Resumo IA ao finalizar a HQ
   const handleGenerateComicSummary = useCallback(async () => {
@@ -2055,18 +2053,15 @@ export function ComicBookReader({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Botão "Quem é esse?" (Enciclopédia IA sem spoilers sobre a página atual) */}
+          {/* Botão "Quem é?" (Raio-X de Personagens + Página de Elenco + Ficha Técnica) */}
           <button
-            onClick={() => {
-              setRatingModalOpen(false);
-              setAskAiOpen((v) => !v);
-            }}
+            onClick={handleOpenCharacterScanner}
             className={`flex items-center gap-1 px-2 sm:px-2.5 h-9 rounded-full text-xs font-semibold border transition active:scale-95 ${
               askAiOpen
                 ? "bg-amber-500 border-amber-400 text-zinc-950"
                 : "bg-zinc-900/90 border-zinc-700/70 text-zinc-200"
             }`}
-            title="Quem é esse? Pergunte à IA sobre esta página (sem spoilers)"
+            title="Quem é? Escanear personagens da página / elenco e ver ficha técnica"
           >
             <HelpCircle className="w-3.5 h-3.5" />
             <span className="hidden md:inline">Quem é?</span>
@@ -2332,50 +2327,140 @@ export function ComicBookReader({
                       8.5,
                       Math.min(18, +(baseFontPx * bubbleZoomFactor).toFixed(1))
                     );
+                    const finalLeft = clampedLeft + popoutOffset.x;
+                    const finalTop = clampedTop + popoutOffset.y;
+                    const estBoxH = Math.min(
+                      estMaxH,
+                      Math.max(46, Math.round(popoutGeometry.height * 0.85))
+                    );
+                    const bubbleCenterX = finalLeft + boxW / 2;
+                    const bubbleCenterY = finalTop + estBoxH / 2;
+
+                    const isNarration =
+                      activeBubble.kind === "narration" ||
+                      activeBubble.shape === "caption";
+                    const isThought =
+                      activeBubble.kind === "thought" ||
+                      activeBubble.shape === "cloud";
+
+                    const tailAnchorX = activeBubble.tailPoint
+                      ? activeBubble.tailPoint.x * panelStageSize.w
+                      : (activeBubble.x + activeBubble.w / 2) * panelStageSize.w;
+                    const tailAnchorY = activeBubble.tailPoint
+                      ? activeBubble.tailPoint.y * panelStageSize.h
+                      : (activeBubble.y + activeBubble.h) * panelStageSize.h;
+
+                    const tdx = tailAnchorX - bubbleCenterX;
+                    const tdy = tailAnchorY - bubbleCenterY;
+                    const tDist = Math.hypot(tdx, tdy);
+                    const showTail = !isNarration && tDist > 18;
+                    const ux = tDist > 0 ? tdx / tDist : 0;
+                    const uy = tDist > 0 ? tdy / tDist : 1;
+                    const px = -uy;
+                    const py = ux;
+                    const baseSpread = Math.min(13, Math.max(7, boxW * 0.065));
+                    const b1x = bubbleCenterX + px * baseSpread;
+                    const b1y = bubbleCenterY + py * baseSpread;
+                    const b2x = bubbleCenterX - px * baseSpread;
+                    const b2y = bubbleCenterY - py * baseSpread;
+
                     return (
-                      <div
+                      <React.Fragment
                         key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
-                        onPointerDown={handlePopoutPointerDown}
-                        onPointerMove={handlePopoutPointerMove}
-                        onPointerUp={handlePopoutPointerUp}
-                        onPointerCancel={handlePopoutPointerUp}
-                        onTouchStart={(e) => e.stopPropagation()}
-                        onTouchEnd={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                        onDoubleClick={(e) => {
-                          e.stopPropagation();
-                          setPopoutOffset({ x: 0, y: 0 });
-                        }}
-                        style={{
-                          left: `${clampedLeft + popoutOffset.x}px`,
-                          top: `${clampedTop + popoutOffset.y}px`,
-                          width: `${boxW}px`,
-                          maxHeight: `${estMaxH}px`,
-                        }}
-                        title="Arraste para mover o balão e ver o quadro atrás (duplo toque centraliza)"
-                        className={`hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-20 overflow-y-auto text-center tracking-tight ${
-                          isLong
-                            ? "px-2.5 py-1.5 leading-tight"
-                            : isMedium
-                              ? "px-3 py-2 leading-snug"
-                              : "px-3.5 py-2.5 leading-snug"
-                        } ${
-                          activeBubble.kind === "narration"
-                            ? "rounded-md bg-amber-100/95 text-zinc-950 border-2 border-zinc-950 font-semibold"
-                            : activeBubble.kind === "thought"
-                              ? "rounded-2xl bg-white/95 text-zinc-950 border-2 border-dashed border-zinc-800 italic font-medium"
-                              : activeBubble.kind === "shout"
-                                ? "rounded-2xl bg-white/95 text-zinc-950 border-[3px] border-red-600 font-black uppercase"
-                                : "rounded-[20px] bg-white/95 text-zinc-950 border-2 border-zinc-950 font-bold uppercase"
-                        }`}
                       >
-                        <span
-                          style={{ fontSize: `${fontSizePx}px` }}
-                          className="block break-words"
+                        {/* Rabo / Cauda dinâmica SVG apontando para quem fala — acompanha o arraste em tempo real! */}
+                        {showTail && (
+                          <svg
+                            width={panelStageSize.w}
+                            height={panelStageSize.h}
+                            viewBox={`0 0 ${panelStageSize.w} ${panelStageSize.h}`}
+                            className="pointer-events-none absolute inset-0 z-[19] overflow-visible"
+                          >
+                            {isThought ? (
+                              <>
+                                {[0.42, 0.66, 0.86].map((t, i) => (
+                                  <circle
+                                    key={i}
+                                    cx={bubbleCenterX + tdx * t}
+                                    cy={bubbleCenterY + tdy * t}
+                                    r={7 - i * 2}
+                                    fill="rgba(255,255,255,0.95)"
+                                    stroke="#18181b"
+                                    strokeWidth="2"
+                                  />
+                                ))}
+                              </>
+                            ) : (
+                              <>
+                                <polygon
+                                  points={`${b1x.toFixed(1)},${b1y.toFixed(1)} ${tailAnchorX.toFixed(1)},${tailAnchorY.toFixed(1)} ${b2x.toFixed(1)},${b2y.toFixed(1)}`}
+                                  fill="rgba(255,255,255,0.96)"
+                                  stroke={
+                                    activeBubble.kind === "shout" ||
+                                    activeBubble.shape === "burst"
+                                      ? "#dc2626"
+                                      : "#09090b"
+                                  }
+                                  strokeWidth="2.2"
+                                  strokeLinejoin="round"
+                                />
+                                <circle
+                                  cx={tailAnchorX}
+                                  cy={tailAnchorY}
+                                  r={2.5}
+                                  fill={
+                                    activeBubble.kind === "shout" ||
+                                    activeBubble.shape === "burst"
+                                      ? "#dc2626"
+                                      : "#09090b"
+                                  }
+                                />
+                              </>
+                            )}
+                          </svg>
+                        )}
+
+                        <div
+                          onPointerDown={handlePopoutPointerDown}
+                          onPointerMove={handlePopoutPointerMove}
+                          onPointerUp={handlePopoutPointerUp}
+                          onPointerCancel={handlePopoutPointerUp}
+                          onTouchStart={(e) => e.stopPropagation()}
+                          onTouchEnd={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setPopoutOffset({ x: 0, y: 0 });
+                          }}
+                          style={{
+                            left: `${finalLeft}px`,
+                            top: `${finalTop}px`,
+                            width: `${boxW}px`,
+                            maxHeight: `${estMaxH}px`,
+                          }}
+                          title="Arraste para mover o balão e ver o quadro atrás (duplo toque centraliza)"
+                          className={`hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-20 overflow-y-auto text-center tracking-tight ${
+                            activeBubble.shape === "oval" ||
+                            (!activeBubble.shape &&
+                              activeBubble.kind === "speech")
+                              ? isLong
+                                ? "px-4 py-2 leading-tight"
+                                : "px-5 py-3 leading-snug"
+                              : isLong
+                                ? "px-2.5 py-1.5 leading-tight"
+                                : isMedium
+                                  ? "px-3 py-2 leading-snug"
+                                  : "px-3.5 py-2.5 leading-snug"
+                          } ${getBubbleShapeClasses(activeBubble)}`}
                         >
-                          {activeBubble.text}
-                        </span>
-                      </div>
+                          <span
+                            style={{ fontSize: `${fontSizePx}px` }}
+                            className="block break-words"
+                          >
+                            {activeBubble.text}
+                          </span>
+                        </div>
+                      </React.Fragment>
                     );
                   })()
                 ) : (
@@ -2844,95 +2929,25 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* Modal "Quem é esse?" — Enciclopédia IA sem spoilers sobre a página atual */}
-        {askAiOpen && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="fixed inset-x-3 top-16 z-40 max-w-md mx-auto"
-          >
-            <div className="rounded-2xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-4 space-y-3 max-h-[75dvh] overflow-y-auto">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4" />
-                  Quem é esse? • Pág. {currentPage} (sem spoilers)
-                </span>
-                <button
-                  onClick={() => setAskAiOpen(false)}
-                  className="text-zinc-500 hover:text-zinc-200"
-                  aria-label="Fechar enciclopédia IA"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  "Quem são os personagens nesta página?",
-                  "Qual o contexto desta cena?",
-                  "Qual referência ou saga aparece aqui?",
-                ].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    disabled={askAiLoading}
-                    onClick={() => {
-                      setAskAiInput(preset);
-                      handleAskPageAi(preset);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] font-medium text-zinc-200 transition active:scale-95 disabled:opacity-50"
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleAskPageAi(askAiInput);
-                }}
-                className="flex items-center gap-2"
-              >
-                <input
-                  type="text"
-                  value={askAiInput}
-                  onChange={(e) => setAskAiInput(e.target.value)}
-                  placeholder="Pergunte sobre algum herói, vilão ou cena..."
-                  className="flex-1 h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
-                />
-                <button
-                  type="submit"
-                  disabled={askAiLoading || !askAiInput.trim()}
-                  className="px-3 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold shrink-0 disabled:opacity-45"
-                >
-                  {askAiLoading ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    "Perguntar"
-                  )}
-                </button>
-              </form>
-
-              {askAiLoading && (
-                <div className="flex items-center gap-2 text-xs text-amber-300 py-2">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Analisando a página atual sem spoilers...</span>
-                </div>
-              )}
-
-              {askAiError && (
-                <p className="text-xs text-red-400 bg-red-950/40 border border-red-500/30 rounded-xl p-2.5">
-                  {askAiError}
-                </p>
-              )}
-
-              {askAiAnswer && (
-                <div className="rounded-xl bg-zinc-950/90 border border-zinc-800 p-3 text-xs text-zinc-200 leading-relaxed whitespace-pre-line">
-                  {askAiAnswer}
-                </div>
-              )}
-            </div>
-          </div>
+        {/* Scanner de Personagens ("Quem é?" — Raio-X visual + Página de Elenco + Ficha Técnica) */}
+        {askAiOpen && scanPageDataUrl && (
+          <CharacterScannerModal
+            pageDataUrl={scanPageDataUrl}
+            comicTitle={source.title}
+            pageNumber={currentPage}
+            geminiApiKey={geminiApiKey}
+            cachedScan={
+              characterScanCacheRef.current.get(`${source.id}:${currentPage}`) ||
+              null
+            }
+            onScanComplete={(res) => {
+              characterScanCacheRef.current.set(
+                `${source.id}:${currentPage}`,
+                res
+              );
+            }}
+            onClose={() => setAskAiOpen(false)}
+          />
         )}
 
         {/* Modal rápido de avaliação (acionado pelo botão Nota no topo) */}

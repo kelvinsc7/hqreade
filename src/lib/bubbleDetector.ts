@@ -8,6 +8,12 @@ export interface BubbleMask {
 }
 
 export type BubbleKind = "speech" | "thought" | "narration" | "shout";
+export type BubbleShape =
+  | "oval"
+  | "rounded_rect"
+  | "cloud"
+  | "burst"
+  | "caption";
 
 export interface BubbleBox {
   /** Coordenadas normalizadas (0..1) relativas à imagem da página */
@@ -20,6 +26,9 @@ export interface BubbleBox {
   /** Texto transcrito/reconstruído pela IA (para leitura nítida em scans borrados) */
   text?: string;
   kind?: BubbleKind;
+  shape?: BubbleShape;
+  /** Ponto normalizado (0..1) para onde a ponta/rabo do balão aponta (quem está falando!) */
+  tailPoint?: { x: number; y: number };
   source?: "ai" | "local";
   /** Máscara exata da silhueta do balão para recorte sem fundo atrás */
   mask?: BubbleMask;

@@ -8,6 +8,12 @@ const GEMINI_MODELS: { id: string; timeoutMs: number }[] = [
 ];
 
 export type AiBubbleKind = "speech" | "thought" | "narration" | "shout";
+export type AiBubbleShape =
+  | "oval"
+  | "rounded_rect"
+  | "cloud"
+  | "burst"
+  | "caption";
 
 export interface AiBubbleResult {
   x: number;
@@ -16,6 +22,8 @@ export interface AiBubbleResult {
   h: number;
   text: string;
   kind: AiBubbleKind;
+  shape: AiBubbleShape;
+  tailPoint?: { x: number; y: number };
   index: number;
 }
 
@@ -76,8 +84,9 @@ export async function POST(request: NextRequest) {
       translateToPt
         ? "4. Transcribe the text inside each bubble and translate it into natural, fluent Brazilian Portuguese (PT-BR). Reconstruct any blurry or low-resolution letters accurately using comic dialogue context."
         : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
-      "5. Classify kind as 'speech', 'thought', 'narration', or 'shout'.",
-      "6. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
+      "5. Classify `kind` as 'speech', 'thought', 'narration', or 'shout', AND `shape` to faithfully match the drawn bubble contour: 'oval' (classic rounded oval speech), 'rounded_rect' (modern rectangular with rounded corners), 'cloud' (fluffy thought bubble), 'burst' (jagged/spiky shout or radio), or 'caption' (rectangular narration box).",
+      "6. For every speech/thought/shout bubble that points to a speaker, return `tail_point` = [y, x] (integers 0-1000) marking the exact tip of the tail / the speaker's mouth or face so the reader can draw a dynamic pointer to who is speaking! For narration/caption boxes without a speaker, return an empty array [].",
+      "7. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
     ].join("\n");
 
     const requestPayload = JSON.stringify({
@@ -130,8 +139,18 @@ export async function POST(request: NextRequest) {
                     type: "STRING",
                     enum: ["speech", "thought", "narration", "shout"],
                   },
+                  shape: {
+                    type: "STRING",
+                    enum: ["oval", "rounded_rect", "cloud", "burst", "caption"],
+                  },
+                  tail_point: {
+                    type: "ARRAY",
+                    items: { type: "INTEGER" },
+                    description:
+                      "[y, x] normalized 0-1000 where the bubble tail points (speaker), or [] if caption/narration",
+                  },
                 },
-                required: ["box_2d", "text", "kind"],
+                required: ["box_2d", "text", "kind", "shape"],
               },
             },
           },
@@ -201,6 +220,8 @@ export async function POST(request: NextRequest) {
             box_2d?: number[];
             text?: string;
             kind?: AiBubbleKind;
+            shape?: AiBubbleShape;
+            tail_point?: number[];
           }[];
         };
 
@@ -242,13 +263,40 @@ export async function POST(request: NextRequest) {
           const h = Math.max(0.025, ymax - ymin);
           if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
 
+          let tailPoint: { x: number; y: number } | undefined;
+          if (
+            Array.isArray(item.tail_point) &&
+            item.tail_point.length === 2 &&
+            item.kind !== "narration" &&
+            item.shape !== "caption"
+          ) {
+            const ty = Math.max(0, Math.min(1000, Number(item.tail_point[0]))) / 1000;
+            const tx = Math.max(0, Math.min(1000, Number(item.tail_point[1]))) / 1000;
+            if (Number.isFinite(tx) && Number.isFinite(ty)) {
+              tailPoint = { x: tx, y: ty };
+            }
+          }
+
+          const kind: AiBubbleKind = item.kind || "speech";
+          const shape: AiBubbleShape =
+            item.shape ||
+            (kind === "narration"
+              ? "caption"
+              : kind === "thought"
+                ? "cloud"
+                : kind === "shout"
+                  ? "burst"
+                  : "oval");
+
           bubbles.push({
             x: xmin,
             y: ymin,
             w,
             h,
             text,
-            kind: item.kind || "speech",
+            kind,
+            shape,
+            tailPoint,
             index: bubbles.length,
           });
         }
