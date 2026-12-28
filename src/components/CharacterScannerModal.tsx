@@ -5,6 +5,7 @@ import {
   BookOpen,
   HelpCircle,
   Loader2,
+  Pencil,
   Shield,
   Sparkles,
   Users,
@@ -53,6 +54,12 @@ export function CharacterScannerModal({
   const [selectedIdx, setSelectedIdx] = useState<number | null>(
     cachedScan && cachedScan.characters.length > 0 ? 0 : null
   );
+
+  // Correção de personagem mal reconhecido
+  const [correctOpen, setCorrectOpen] = useState(false);
+  const [correctInput, setCorrectInput] = useState("");
+  const [correctLoading, setCorrectLoading] = useState(false);
+  const [correctError, setCorrectError] = useState<string | null>(null);
 
   // Aba de pergunta livre
   const [askInput, setAskInput] = useState("");
@@ -155,6 +162,60 @@ export function CharacterScannerModal({
     }
   };
 
+  const handleCorrectCharacter = async (targetName: string) => {
+    const cleaned = targetName.trim();
+    if (!cleaned || correctLoading || selectedIdx === null || !scanData) return;
+
+    setCorrectLoading(true);
+    setCorrectError(null);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (geminiApiKey) headers["x-gemini-api-key"] = geminiApiKey;
+
+      const res = await fetch("/api/ai/scan-characters", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "lookup",
+          characterName: cleaned,
+          comicTitle,
+          pageNumber,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.character) {
+        setCorrectError(data.error || "Não foi possível carregar a ficha técnica.");
+        return;
+      }
+
+      const prevChar = scanData.characters[selectedIdx];
+      const updatedChar: ScannedCharacter = {
+        ...data.character,
+        x: prevChar.x,
+        y: prevChar.y,
+        w: prevChar.w,
+        h: prevChar.h,
+      };
+      const updatedCharacters = scanData.characters.map((c, idx) =>
+        idx === selectedIdx ? updatedChar : c
+      );
+      const updatedScan: CharacterScanResult = {
+        ...scanData,
+        characters: updatedCharacters,
+      };
+      setScanData(updatedScan);
+      onScanComplete(updatedScan);
+      setCorrectOpen(false);
+      setCorrectInput("");
+    } catch {
+      setCorrectError("Falha de conexão ao buscar ficha técnica.");
+    } finally {
+      setCorrectLoading(false);
+    }
+  };
+
   const selectedChar =
     scanData && selectedIdx !== null
       ? scanData.characters[selectedIdx] || null
@@ -251,7 +312,11 @@ export function CharacterScannerModal({
                       <button
                         key={`${char.name}-${idx}`}
                         type="button"
-                        onClick={() => setSelectedIdx(idx)}
+                        onClick={() => {
+                          setSelectedIdx(idx);
+                          setCorrectOpen(false);
+                          setCorrectError(null);
+                        }}
                         style={{
                           left: `${char.x * 100}%`,
                           top: `${char.y * 100}%`,
@@ -309,7 +374,11 @@ export function CharacterScannerModal({
                       <button
                         key={`${c.name}-pill-${idx}`}
                         type="button"
-                        onClick={() => setSelectedIdx(idx)}
+                        onClick={() => {
+                          setSelectedIdx(idx);
+                          setCorrectOpen(false);
+                          setCorrectError(null);
+                        }}
                         className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition active:scale-95 ${
                           selectedIdx === idx
                             ? "bg-amber-500 border-amber-400 text-zinc-950 shadow"
@@ -341,15 +410,93 @@ export function CharacterScannerModal({
                               )}
                           </p>
                         </div>
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border shrink-0 ${
-                            ALIGNMENT_STYLE[selectedChar.alignment] ||
-                            ALIGNMENT_STYLE.Herói
-                          }`}
-                        >
-                          {selectedChar.alignment}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                              ALIGNMENT_STYLE[selectedChar.alignment] ||
+                              ALIGNMENT_STYLE.Herói
+                            }`}
+                          >
+                            {selectedChar.alignment}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCorrectOpen((v) => !v);
+                              setCorrectError(null);
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition active:scale-95 ${
+                              correctOpen
+                                ? "bg-amber-500 border-amber-400 text-zinc-950"
+                                : "bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white"
+                            }`}
+                            title="Não é este personagem? Clique para corrigir"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Corrigir</span>
+                          </button>
+                        </div>
                       </div>
+
+                      {/* Caixa de Correção (outras opções possíveis + campo livre) */}
+                      {correctOpen && (
+                        <div className="rounded-xl bg-zinc-950 border border-amber-500/40 p-3 space-y-2.5">
+                          <span className="text-[11px] font-bold text-amber-300 block">
+                            Não é {selectedChar.name}? Escolha uma opção ou
+                            digite o nome correto:
+                          </span>
+
+                          {selectedChar.alternatives &&
+                            selectedChar.alternatives.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {selectedChar.alternatives.map((alt, i) => (
+                                  <button
+                                    key={i}
+                                    type="button"
+                                    disabled={correctLoading}
+                                    onClick={() => handleCorrectCharacter(alt)}
+                                    className="px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-amber-500 hover:text-zinc-950 border border-zinc-700 text-[11px] font-semibold text-zinc-200 transition active:scale-95 disabled:opacity-50"
+                                  >
+                                    {alt}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              handleCorrectCharacter(correctInput);
+                            }}
+                            className="flex items-center gap-2"
+                          >
+                            <input
+                              type="text"
+                              value={correctInput}
+                              onChange={(e) => setCorrectInput(e.target.value)}
+                              placeholder="Digite o nome real do personagem..."
+                              className="flex-1 h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+                            />
+                            <button
+                              type="submit"
+                              disabled={correctLoading || !correctInput.trim()}
+                              className="px-3 h-8 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold shrink-0 disabled:opacity-45"
+                            >
+                              {correctLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                "Buscar"
+                              )}
+                            </button>
+                          </form>
+
+                          {correctError && (
+                            <p className="text-[11px] text-red-400">
+                              {correctError}
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       {selectedChar.roleInScene && (
                         <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-200">
