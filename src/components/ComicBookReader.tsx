@@ -1513,23 +1513,62 @@ export function ComicBookReader({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTypingField =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (askAiOpen) {
+          setAskAiOpen(false);
+        } else if (ratingModalOpen) {
+          setRatingModalOpen(false);
+        } else if (modeSettingsOpen) {
+          setModeSettingsOpen(false);
+        } else if (bubbleListOpen) {
+          setBubbleListOpen(false);
+        } else if (bookTappedBubble) {
+          setBookTappedBubble(null);
+        } else if (panelTappedBubble) {
+          setPanelTappedBubble(null);
+        } else if (zoomMode) {
+          setZoomMode(false);
+        } else {
+          onClose();
+        }
+        return;
+      }
+
+      // Nunca interceptar Espaço ou Setas enquanto o usuário digita ou com modal aberto
+      if (isTypingField || askAiOpen || ratingModalOpen) {
+        return;
+      }
+
       if (e.key === "ArrowRight" || e.key === " ") {
         e.preventDefault();
         goNext();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         goPrev();
-      } else if (e.key === "Escape") {
-        if (zoomMode) {
-          setZoomMode(false);
-        } else {
-          onClose();
-        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [goNext, goPrev, zoomMode, onClose]);
+  }, [
+    goNext,
+    goPrev,
+    zoomMode,
+    askAiOpen,
+    ratingModalOpen,
+    modeSettingsOpen,
+    bubbleListOpen,
+    bookTappedBubble,
+    panelTappedBubble,
+    onClose,
+  ]);
 
   const toggleFullscreen = async () => {
     try {
