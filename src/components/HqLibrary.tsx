@@ -9,6 +9,8 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Cloud,
+  CloudOff,
   Download,
   ExternalLink,
   Eye,
@@ -56,6 +58,7 @@ import {
   getSavedGeminiKey,
   getSavedRootFolderId,
   getSavedSagasSheetId,
+  getSavedSyncCode,
   markComicAsRead,
   removeComicRating,
   removeReadingProgress,
@@ -64,6 +67,8 @@ import {
   saveGeminiKey,
   saveRootFolderId,
   saveSagasSheetId,
+  saveSyncCode,
+  syncWithCloudNow,
   toggleFavorite,
 } from "@/lib/storage";
 import {
@@ -113,6 +118,9 @@ export function HqLibrary() {
 
   const [apiKey, setApiKey] = useState("");
   const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [syncCode, setSyncCode] = useState("");
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const [rootFolderId, setRootFolderId] = useState(DEFAULT_FOLDER_ID);
   const [sagasSheetId, setSagasSheetId] = useState(DEFAULT_SAGAS_SHEET_ID);
   const [currentFolderId, setCurrentFolderId] = useState(DEFAULT_FOLDER_ID);
@@ -152,6 +160,7 @@ export function HqLibrary() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftApiKey, setDraftApiKey] = useState("");
   const [draftGeminiKey, setDraftGeminiKey] = useState("");
+  const [draftSyncCode, setDraftSyncCode] = useState("");
   const [draftFolderInput, setDraftFolderInput] = useState("");
   const [draftSagasInput, setDraftSagasInput] = useState("");
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -169,10 +178,37 @@ export function HqLibrary() {
     setOfflineComics(await listOfflineComics());
   }, []);
 
-  // Carregar preferências e dados locais
+  const runCloudSync = useCallback(
+    async (codeOverride?: string) => {
+      const code = (codeOverride ?? getSavedSyncCode()).trim();
+      if (code.length < 3) return;
+      setSyncBusy(true);
+      try {
+        const res = await syncWithCloudNow(code);
+        if (res.ok) {
+          if (res.action === "pulled") {
+            await refreshLocalState();
+            setSyncFeedback("Sincronizado da nuvem ✓");
+          } else if (res.action === "pushed") {
+            setSyncFeedback("Salvo na nuvem ✓");
+          } else {
+            setSyncFeedback("Tudo atualizado ✓");
+          }
+        } else {
+          setSyncFeedback(res.error || "Erro na sincronização.");
+        }
+      } finally {
+        setSyncBusy(false);
+      }
+    },
+    [refreshLocalState]
+  );
+
+  // Carregar preferências e dados locais + sincronizar automaticamente na nuvem
   useEffect(() => {
     const savedKey = getSavedApiKey();
     const savedGemini = getSavedGeminiKey();
+    const savedSync = getSavedSyncCode();
     const savedRoot = getSavedRootFolderId();
     const savedSagas = getSavedSagasSheetId();
 
@@ -180,13 +216,31 @@ export function HqLibrary() {
     setDraftApiKey(savedKey);
     setGeminiApiKey(savedGemini);
     setDraftGeminiKey(savedGemini);
+    setSyncCode(savedSync);
+    setDraftSyncCode(savedSync);
     setRootFolderId(savedRoot);
     setCurrentFolderId(savedRoot);
     setDraftFolderInput(savedRoot);
     setSagasSheetId(savedSagas);
     setDraftSagasInput(savedSagas);
     refreshLocalState();
-  }, [refreshLocalState]);
+
+    if (savedSync.length >= 3) {
+      runCloudSync(savedSync);
+    }
+  }, [refreshLocalState, runCloudSync]);
+
+  // Ressincronizar automaticamente ao voltar para a aba (PC ↔ Celular)
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        const code = getSavedSyncCode();
+        if (code.length >= 3) runCloudSync(code);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [runCloudSync]);
 
   // Buscar conteúdo da pasta atual no Google Drive
   const fetchFolder = useCallback(
@@ -675,20 +729,26 @@ export function HqLibrary() {
       extractGoogleSheetId(draftSagasInput) || DEFAULT_SAGAS_SHEET_ID;
     const cleanedKey = draftApiKey.trim();
     const cleanedGemini = draftGeminiKey.trim();
+    const cleanedSync = draftSyncCode.trim();
 
     saveApiKey(cleanedKey);
     saveGeminiKey(cleanedGemini);
+    saveSyncCode(cleanedSync);
     saveRootFolderId(parsedFolder);
     saveSagasSheetId(parsedSheet);
 
     setApiKey(cleanedKey);
     setGeminiApiKey(cleanedGemini);
+    setSyncCode(cleanedSync);
     setRootFolderId(parsedFolder);
     setSagasSheetId(parsedSheet);
     setBreadcrumbs([]);
     setCurrentFolderId(parsedFolder);
     setSettingsOpen(false);
     fetchFolder(parsedFolder, cleanedKey);
+    if (cleanedSync.length >= 3) {
+      runCloudSync(cleanedSync);
+    }
   };
 
   const driveProgressList = progressList.filter(
@@ -807,8 +867,44 @@ export function HqLibrary() {
 
             <button
               onClick={() => {
+                if (syncCode.length >= 3) {
+                  runCloudSync(syncCode);
+                } else {
+                  setDraftApiKey(apiKey);
+                  setDraftGeminiKey(geminiApiKey);
+                  setDraftSyncCode(syncCode);
+                  setDraftFolderInput(rootFolderId);
+                  setDraftSagasInput(sagasSheetId);
+                  setSettingsError(null);
+                  setSettingsOpen(true);
+                }
+              }}
+              className={`flex items-center justify-center w-9 h-9 rounded-lg border active:scale-95 transition ${
+                syncCode.length >= 3
+                  ? "bg-emerald-950/70 border-emerald-500/40 text-emerald-400 hover:bg-emerald-900/50"
+                  : "bg-zinc-900 border-zinc-700/80 text-zinc-400 hover:text-zinc-200"
+              }`}
+              aria-label="Sincronização na nuvem"
+              title={
+                syncCode.length >= 3
+                  ? `Sincronização ativa (${syncFeedback || "clique para sincronizar agora"})`
+                  : "Configurar sincronização na nuvem (PC ↔ Celular)"
+              }
+            >
+              {syncBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : syncCode.length >= 3 ? (
+                <Cloud className="w-4 h-4" />
+              ) : (
+                <CloudOff className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              onClick={() => {
                 setDraftApiKey(apiKey);
                 setDraftGeminiKey(geminiApiKey);
+                setDraftSyncCode(syncCode);
                 setDraftFolderInput(rootFolderId);
                 setDraftSagasInput(sagasSheetId);
                 setSettingsError(null);
@@ -1894,6 +1990,50 @@ export function HqLibrary() {
             </div>
 
             <form onSubmit={handleSaveSettings} className="space-y-4">
+              {/* Sincronização Automática na Nuvem (PC ↔ Celular) */}
+              <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                    <Cloud className="w-4 h-4" />
+                    Sincronização na Nuvem (PC ↔ Celular)
+                  </label>
+                  {syncFeedback && (
+                    <span className="text-[11px] font-semibold text-emerald-400">
+                      {syncFeedback}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-zinc-400 leading-snug">
+                  Digite o <strong>mesmo código pessoal</strong> no PC e no
+                  celular para sincronizar automaticamente progresso, páginas,
+                  favoritos, notas, resumos IA e sagas.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={draftSyncCode}
+                    onChange={(e) => setDraftSyncCode(e.target.value)}
+                    placeholder="Ex: kelvin-marvel-2026"
+                    className="flex-1 h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-700 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500"
+                  />
+                  {draftSyncCode.trim().length >= 3 && (
+                    <button
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => {
+                        const clean = draftSyncCode.trim();
+                        saveSyncCode(clean);
+                        setSyncCode(clean);
+                        runCloudSync(clean);
+                      }}
+                      className="px-3 h-9 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0 disabled:opacity-50"
+                    >
+                      {syncBusy ? "..." : "Sincronizar"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-zinc-300 block">
                   Google Drive API Key (opcional se configurada no servidor)

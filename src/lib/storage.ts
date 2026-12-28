@@ -19,6 +19,8 @@ const KEY_RATINGS = "hqread_comic_ratings";
 const KEY_SAGA_OVERRIDES = "hqread_saga_status_overrides";
 const KEY_SAGA_RATINGS = "hqread_saga_rating_overrides";
 const KEY_READER_MODE = "hqread_reader_mode";
+const KEY_SYNC_CODE = "hqread_cloud_sync_code";
+const KEY_SYNC_UPDATED_AT = "hqread_cloud_sync_updated_at";
 
 export type ReaderMode = "book" | "panel" | "bubble" | "scroll";
 
@@ -123,6 +125,7 @@ export function saveReadingProgress(entry: ReadingProgress): void {
     const list = getReadingProgressList().filter((item) => item.id !== entry.id);
     const updated = [entry, ...list].slice(0, 40);
     window.localStorage.setItem(KEY_PROGRESS, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore quota errors
   }
@@ -133,6 +136,7 @@ export function removeReadingProgress(id: string): void {
   try {
     const list = getReadingProgressList().filter((item) => item.id !== id);
     window.localStorage.setItem(KEY_PROGRESS, JSON.stringify(list));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore storage errors
   }
@@ -192,6 +196,7 @@ export function markComicCompletedAndQueueNext(
       // Ignore storage errors
     }
   }
+  scheduleCloudSyncPush();
 }
 
 /* ==================== HQs LIDAS ==================== */
@@ -219,6 +224,7 @@ export function markComicAsRead(id: string, isRead: boolean): string[] {
   const updated = Array.from(set);
   try {
     window.localStorage.setItem(KEY_READ_IDS, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -250,6 +256,7 @@ export function toggleFavorite(item: Omit<FavoriteItem, "addedAt">): FavoriteIte
 
   try {
     window.localStorage.setItem(KEY_FAVORITES, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -284,6 +291,7 @@ export function saveSagaStatusOverride(
       `${KEY_SAGA_OVERRIDES}:${fileId}`,
       JSON.stringify(updated)
     );
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -325,6 +333,7 @@ export function saveComicRating(entry: ComicRating): ComicRating[] {
   ];
   try {
     window.localStorage.setItem(KEY_RATINGS, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -336,6 +345,7 @@ export function removeComicRating(id: string): ComicRating[] {
   const updated = getComicRatings().filter((r) => r.id !== id);
   try {
     window.localStorage.setItem(KEY_RATINGS, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -371,6 +381,7 @@ export function saveSagaRatingOverride(
       `${KEY_SAGA_RATINGS}:${fileId}`,
       JSON.stringify(updated)
     );
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -543,6 +554,7 @@ export function saveCustomAiSaga(saga: CustomAiSaga): CustomAiSaga[] {
   const updated = [saga, ...current];
   try {
     window.localStorage.setItem(KEY_CUSTOM_AI_SAGAS, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -556,6 +568,7 @@ export function deleteCustomAiSaga(sagaId: string): CustomAiSaga[] {
     window.localStorage.setItem(KEY_CUSTOM_AI_SAGAS, JSON.stringify(updated));
     clearSagaStatusOverrides(sagaId);
     clearSagaRatingOverrides(sagaId);
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -607,6 +620,7 @@ export function saveComicSummary(
   const updated = [entry, ...current].slice(0, 120);
   try {
     window.localStorage.setItem(KEY_COMIC_SUMMARIES, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -618,6 +632,7 @@ export function deleteComicSummary(id: string): SavedComicSummary[] {
   const updated = getComicSummaries().filter((s) => s.id !== id);
   try {
     window.localStorage.setItem(KEY_COMIC_SUMMARIES, JSON.stringify(updated));
+    scheduleCloudSyncPush();
   } catch {
     // Ignore
   }
@@ -691,5 +706,169 @@ export function importAllUserDataJson(rawJson: string): {
       restoredKeys: 0,
       error: "Não foi possível ler o JSON de backup.",
     };
+  }
+}
+
+/* ==================== SINCRONIZAÇÃO NA NUVEM (UPSTASH REDIS) ==================== */
+
+let syncPushTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function getSavedSyncCode(): string {
+  if (!isBrowser()) return "";
+  return window.localStorage.getItem(KEY_SYNC_CODE) || "";
+}
+
+export function saveSyncCode(code: string): void {
+  if (!isBrowser()) return;
+  const cleaned = code.trim();
+  if (cleaned) {
+    window.localStorage.setItem(KEY_SYNC_CODE, cleaned);
+  } else {
+    window.localStorage.removeItem(KEY_SYNC_CODE);
+  }
+}
+
+export function getLocalSyncUpdatedAt(): number {
+  if (!isBrowser()) return 0;
+  return Number(window.localStorage.getItem(KEY_SYNC_UPDATED_AT) || 0);
+}
+
+function collectSyncableSnapshot(): Record<string, string | null> {
+  const snapshot: Record<string, string | null> = {};
+  if (!isBrowser()) return snapshot;
+  for (let i = 0; i < window.localStorage.length; i++) {
+    const k = window.localStorage.key(i);
+    if (!k) continue;
+    if (
+      k === KEY_PROGRESS ||
+      k === KEY_READ_IDS ||
+      k === KEY_FAVORITES ||
+      k === KEY_RATINGS ||
+      k === KEY_CUSTOM_AI_SAGAS ||
+      k === KEY_COMIC_SUMMARIES ||
+      k.startsWith(`${KEY_SAGA_OVERRIDES}:`) ||
+      k.startsWith(`${KEY_SAGA_RATINGS}:`)
+    ) {
+      snapshot[k] = window.localStorage.getItem(k);
+    }
+  }
+  return snapshot;
+}
+
+export async function pushCloudSyncNow(codeOverride?: string): Promise<{
+  ok: boolean;
+  updatedAt?: number;
+  error?: string;
+}> {
+  if (!isBrowser()) return { ok: false, error: "Ambiente inválido." };
+  const code = (codeOverride ?? getSavedSyncCode()).trim();
+  if (code.length < 3) return { ok: false, error: "Código de sincronização não definido." };
+
+  const updatedAt = getLocalSyncUpdatedAt() || Date.now();
+  window.localStorage.setItem(KEY_SYNC_UPDATED_AT, String(updatedAt));
+
+  try {
+    const res = await fetch("/api/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code,
+        updatedAt,
+        data: collectSyncableSnapshot(),
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      return { ok: false, error: json.error || "Erro ao enviar para a nuvem." };
+    }
+    window.dispatchEvent(
+      new CustomEvent("hqread-sync-updated", {
+        detail: { status: "synced", updatedAt },
+      })
+    );
+    return { ok: true, updatedAt };
+  } catch {
+    return { ok: false, error: "Falha de conexão na sincronização." };
+  }
+}
+
+export function scheduleCloudSyncPush(): void {
+  if (!isBrowser()) return;
+  const now = Date.now();
+  window.localStorage.setItem(KEY_SYNC_UPDATED_AT, String(now));
+
+  const code = getSavedSyncCode();
+  if (code.length < 3) return;
+
+  if (syncPushTimer) clearTimeout(syncPushTimer);
+  syncPushTimer = setTimeout(() => {
+    syncPushTimer = null;
+    pushCloudSyncNow(code);
+  }, 1500);
+}
+
+export async function syncWithCloudNow(codeOverride?: string): Promise<{
+  ok: boolean;
+  action?: "pulled" | "pushed" | "up-to-date";
+  updatedAt?: number;
+  error?: string;
+}> {
+  if (!isBrowser()) return { ok: false, error: "Ambiente inválido." };
+  const code = (codeOverride ?? getSavedSyncCode()).trim();
+  if (code.length < 3) {
+    return {
+      ok: false,
+      error: "Informe um código pessoal com pelo menos 3 caracteres.",
+    };
+  }
+
+  try {
+    const res = await fetch(`/api/sync?code=${encodeURIComponent(code)}`, {
+      cache: "no-store",
+    });
+    const json = (await res.json()) as {
+      exists?: boolean;
+      updatedAt?: number;
+      data?: Record<string, string | null> | null;
+      error?: string;
+    };
+
+    if (!res.ok) {
+      return { ok: false, error: json.error || "Erro ao sincronizar." };
+    }
+
+    const localUpdatedAt = getLocalSyncUpdatedAt();
+    const cloudUpdatedAt = Number(json.updatedAt || 0);
+
+    // Se a nuvem tem dados mais recentes, puxa e aplica localmente!
+    if (json.exists && json.data && cloudUpdatedAt > localUpdatedAt) {
+      for (const [k, v] of Object.entries(json.data)) {
+        if (k.startsWith("hqread_") && !k.includes("api_key")) {
+          if (typeof v === "string") {
+            window.localStorage.setItem(k, v);
+          } else if (v === null) {
+            window.localStorage.removeItem(k);
+          }
+        }
+      }
+      window.localStorage.setItem(KEY_SYNC_UPDATED_AT, String(cloudUpdatedAt));
+      window.dispatchEvent(
+        new CustomEvent("hqread-sync-updated", {
+          detail: { status: "synced", updatedAt: cloudUpdatedAt },
+        })
+      );
+      return { ok: true, action: "pulled", updatedAt: cloudUpdatedAt };
+    }
+
+    // Se local é mais recente ou nuvem ainda está vazia, envia local para a nuvem!
+    if (!json.exists || localUpdatedAt > cloudUpdatedAt) {
+      const pushed = await pushCloudSyncNow(code);
+      if (!pushed.ok) return pushed;
+      return { ok: true, action: "pushed", updatedAt: pushed.updatedAt };
+    }
+
+    return { ok: true, action: "up-to-date", updatedAt: cloudUpdatedAt };
+  } catch {
+    return { ok: false, error: "Falha de conexão com a nuvem." };
   }
 }
