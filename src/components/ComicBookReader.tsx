@@ -138,6 +138,8 @@ export function ComicBookReader({
     total: number;
   }>({ done: 0, total: 0 });
   const [crispTextMode, setCrispTextMode] = useState(true);
+  const [bubbleZoomFactor, setBubbleZoomFactor] = useState(1);
+  const [popoutOffset, setPopoutOffset] = useState({ x: 0, y: 0 });
   const [panelBubbleOverlay, setPanelBubbleOverlay] = useState(false);
   const [panelTappedBubble, setPanelTappedBubble] = useState<BubbleBox | null>(
     null
@@ -156,6 +158,13 @@ export function ComicBookReader({
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const panelTappedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const popoutDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const detectionCacheRef = useRef<
     Map<string, { bubbles: BubbleBox[]; panels: PanelBox[] }>
   >(new Map());
@@ -1455,6 +1464,45 @@ export function ComicBookReader({
     setPanelTappedBubble(null);
   }, [currentPage, panelIndex, readerMode, bubbleFullPageView]);
 
+  // Modo Balões: resetar deslocamento de arraste ao mudar de balão ou página
+  useEffect(() => {
+    setPopoutOffset({ x: 0, y: 0 });
+  }, [currentPage, bubbleIndex, readerMode]);
+
+  const handlePopoutPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    popoutDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: popoutOffset.x,
+      origY: popoutOffset.y,
+    };
+  };
+
+  const handlePopoutPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = popoutDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    setPopoutOffset({
+      x: drag.origX + (e.clientX - drag.startX),
+      y: drag.origY + (e.clientY - drag.startY),
+    });
+  };
+
+  const handlePopoutPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = popoutDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    popoutDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
   // Recortar em alta definição o balão clicado no Modo Quadros (quando exibindo imagem original)
   const showCrispPanelTapped = Boolean(
     panelTappedBubble?.text && crispTextMode
@@ -1587,12 +1635,13 @@ export function ComicBookReader({
     const rawW = activeBubble.w * stageW;
     const rawH = activeBubble.h * stageH;
 
-    const maxW = stageW * 0.88;
-    const maxH = stageH * 0.48;
-    const targetScale = Math.max(
-      1.65,
-      Math.min(2.45, maxW / Math.max(rawW, 20), maxH / Math.max(rawH, 20))
+    const maxW = stageW * 0.9;
+    const maxH = stageH * 0.52;
+    const baseScale = Math.max(
+      1.55,
+      Math.min(2.35, maxW / Math.max(rawW, 20), maxH / Math.max(rawH, 20))
     );
+    const targetScale = Math.max(0.85, baseScale * bubbleZoomFactor);
 
     const outW = Math.min(maxW, Math.round(rawW * targetScale));
     const outH = Math.min(maxH, Math.round(rawH * targetScale));
@@ -2091,9 +2140,13 @@ export function ComicBookReader({
                     const txtLen = activeBubble.text?.length || 0;
                     const isLong = txtLen > 160;
                     const isMedium = txtLen > 75 && txtLen <= 160;
-                    const boxW = Math.min(
+                    const baseBoxW = Math.min(
                       panelStageSize.w * (isLong ? 0.86 : 0.78),
                       Math.max(isLong ? 240 : 175, popoutGeometry.width)
+                    );
+                    const boxW = Math.min(
+                      panelStageSize.w * 0.92,
+                      Math.max(120, Math.round(baseBoxW * bubbleZoomFactor))
                     );
                     const clampedLeft = Math.max(
                       8,
@@ -2106,7 +2159,9 @@ export function ComicBookReader({
                         )
                       )
                     );
-                    const estMaxH = Math.round(panelStageSize.h * 0.34);
+                    const estMaxH = Math.round(
+                      panelStageSize.h * Math.min(0.48, 0.34 * bubbleZoomFactor)
+                    );
                     const clampedTop = Math.max(
                       showHud ? 58 : 8,
                       Math.min(
@@ -2114,16 +2169,33 @@ export function ComicBookReader({
                         popoutGeometry.top
                       )
                     );
+                    const baseFontPx = isLong ? 10.5 : isMedium ? 11.5 : 12.5;
+                    const fontSizePx = Math.max(
+                      8.5,
+                      Math.min(18, +(baseFontPx * bubbleZoomFactor).toFixed(1))
+                    );
                     return (
                       <div
                         key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
+                        onPointerDown={handlePopoutPointerDown}
+                        onPointerMove={handlePopoutPointerMove}
+                        onPointerUp={handlePopoutPointerUp}
+                        onPointerCancel={handlePopoutPointerUp}
+                        onTouchStart={(e) => e.stopPropagation()}
+                        onTouchEnd={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          setPopoutOffset({ x: 0, y: 0 });
+                        }}
                         style={{
-                          left: `${clampedLeft}px`,
-                          top: `${clampedTop}px`,
+                          left: `${clampedLeft + popoutOffset.x}px`,
+                          top: `${clampedTop + popoutOffset.y}px`,
                           width: `${boxW}px`,
                           maxHeight: `${estMaxH}px`,
                         }}
-                        className={`hq-bubble-popout pointer-events-none absolute z-20 overflow-hidden text-center tracking-tight ${
+                        title="Arraste para mover o balão e ver o quadro atrás (duplo toque centraliza)"
+                        className={`hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-20 overflow-y-auto text-center tracking-tight ${
                           isLong
                             ? "px-2.5 py-1.5 leading-tight"
                             : isMedium
@@ -2140,13 +2212,8 @@ export function ComicBookReader({
                         }`}
                       >
                         <span
-                          className={`block break-words ${
-                            isLong
-                              ? "text-[10px] sm:text-[11px]"
-                              : isMedium
-                                ? "text-[11px] sm:text-[12px]"
-                                : "text-[12px] sm:text-[13px]"
-                          }`}
+                          style={{ fontSize: `${fontSizePx}px` }}
+                          className="block break-words"
                         >
                           {activeBubble.text}
                         </span>
@@ -2156,17 +2223,29 @@ export function ComicBookReader({
                 ) : (
                   <div
                     key={`img-${currentPage}-${bubbleIndex}`}
+                    onPointerDown={handlePopoutPointerDown}
+                    onPointerMove={handlePopoutPointerMove}
+                    onPointerUp={handlePopoutPointerUp}
+                    onPointerCancel={handlePopoutPointerUp}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onTouchEnd={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setPopoutOffset({ x: 0, y: 0 });
+                    }}
                     style={{
-                      left: `${popoutGeometry.left}px`,
-                      top: `${popoutGeometry.top}px`,
+                      left: `${popoutGeometry.left + popoutOffset.x}px`,
+                      top: `${popoutGeometry.top + popoutOffset.y}px`,
                       width: `${popoutGeometry.width}px`,
                       height: `${popoutGeometry.height}px`,
                     }}
-                    className="hq-bubble-popout pointer-events-none absolute z-20"
+                    title="Arraste para mover o balão e ver o quadro atrás (duplo toque centraliza)"
+                    className="hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-20"
                   >
                     <canvas
                       ref={popoutCanvasRef}
-                      className="w-full h-full block object-contain rounded-xl"
+                      className="w-full h-full block object-contain rounded-xl pointer-events-none"
                     />
                   </div>
                 ))}
@@ -2813,6 +2892,53 @@ export function ComicBookReader({
                       : `IA ${aiPreloadProgress.done}/${aiPreloadProgress.total}`}
                   </span>
                 </span>
+              )}
+
+              {readerMode === "bubble" && activeBubble && !aiAnalyzing && (
+                <div className="inline-flex items-center rounded-full bg-zinc-900/90 border border-zinc-700 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setBubbleZoomFactor((z) =>
+                        Math.max(0.6, +(z - 0.15).toFixed(2))
+                      );
+                    }}
+                    disabled={bubbleZoomFactor <= 0.6}
+                    className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
+                    title="Diminuir tamanho do balão"
+                    aria-label="Diminuir tamanho do balão"
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setBubbleZoomFactor(1);
+                      setPopoutOffset({ x: 0, y: 0 });
+                    }}
+                    className="px-1.5 py-1 text-[10px] font-semibold text-zinc-300 border-x border-zinc-700/80"
+                    title="Resetar tamanho e posição do balão"
+                  >
+                    {Math.round(bubbleZoomFactor * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setBubbleZoomFactor((z) =>
+                        Math.min(1.45, +(z + 0.15).toFixed(2))
+                      );
+                    }}
+                    disabled={bubbleZoomFactor >= 1.45}
+                    className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
+                    title="Aumentar tamanho do balão"
+                    aria-label="Aumentar tamanho do balão"
+                  >
+                    +
+                  </button>
+                </div>
               )}
 
               {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
