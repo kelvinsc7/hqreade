@@ -188,6 +188,14 @@ export function ComicBookReader({
   const [panelTappedBubble, setPanelTappedBubble] = useState<BubbleBox | null>(
     null
   );
+  const [bookBubblesByPage, setBookBubblesByPage] = useState<
+    Record<number, BubbleBox[]>
+  >({});
+  const [bookTappedBubble, setBookTappedBubble] = useState<{
+    bubble: BubbleBox;
+    pageNumber: number;
+    offsetX: number;
+  } | null>(null);
   const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
@@ -202,6 +210,8 @@ export function ComicBookReader({
   const panelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const popoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const panelTappedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bookTappedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const aiRateLimitUntilRef = useRef(0);
   const popoutDragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -902,6 +912,11 @@ export function ComicBookReader({
             return null;
           }
 
+          if (aiRes.status === 429) {
+            aiRateLimitUntilRef.current = Date.now() + 25000;
+            return null;
+          }
+
           if (!aiRes.ok) {
             return null;
           }
@@ -1005,11 +1020,19 @@ export function ComicBookReader({
       if (!alreadyCachedPages.has(p)) queue.push(p);
     }
 
-    const CONCURRENCY = 2;
+    const CONCURRENCY = 1;
     let cursor = 0;
 
     async function worker() {
       while (!cancelled && !aiAuthFailedRef.current) {
+        const now = Date.now();
+        if (aiRateLimitUntilRef.current > now) {
+          await new Promise((r) =>
+            setTimeout(r, Math.min(25000, aiRateLimitUntilRef.current - now))
+          );
+          if (cancelled) break;
+        }
+
         const idx = cursor++;
         if (idx >= queue.length) break;
         const pageNum = queue[idx];
@@ -1025,8 +1048,8 @@ export function ComicBookReader({
           });
         }
 
-        // Pequena pausa para manter a UI 60fps e respeitar limites da API
-        await new Promise((r) => setTimeout(r, res !== null ? 180 : 900));
+        // Respeitar cota gratuita (~14 req/min) sem estourar 429
+        await new Promise((r) => setTimeout(r, res !== null ? 4200 : 6000));
       }
     }
 
@@ -1600,10 +1623,156 @@ export function ComicBookReader({
     }
   }, [summaryLoading, numPages, source.id, source.title, translateToPt, geminiApiKey]);
 
-  // Modo Balões: resetar deslocamento de arraste ao mudar de balão ou página
+  // Modo Livro: limpar balão ampliado ao trocar de página/modo/zoom
+  useEffect(() => {
+    setBookTappedBubble(null);
+  }, [currentPage, readerMode, zoomMode, translateToPt]);
+
+  // Modo Livro: carregar balões da(s) página(s) visíveis para clique direto em qualquer balão pequeno!
+  useEffect(() => {
+    if (
+      loading ||
+      error ||
+      numPages <= 1 ||
+      zoomMode ||
+      readerMode !== "book"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const visiblePages: number[] = [];
+    if (!isDoublePage) {
+      if (currentPage > 1) visiblePages.push(currentPage);
+    } else if (currentPage >= 2) {
+      const leftP = currentPage % 2 === 0 ? currentPage : currentPage - 1;
+      if (leftP > 1 && leftP <= numPages) visiblePages.push(leftP);
+      if (leftP + 1 <= numPages) visiblePages.push(leftP + 1);
+    }
+
+    async function loadBookBubbles() {
+      for (const p of visiblePages) {
+        if (cancelled) return;
+        const aiKey = `${source.id}:${p}:${translateToPt ? "pt" : "orig"}`;
+        const memHit = aiPageCacheRef.current.get(aiKey);
+        if (memHit) {
+          setBookBubblesByPage((prev) => ({ ...prev, [p]: memHit.bubbles }));
+          continue;
+        }
+        const diskHit = getCachedAiPage(source.id, p, translateToPt);
+        if (diskHit) {
+          const mapped: BubbleBox[] = diskHit.bubbles.map((b, idx) => ({
+            ...b,
+            index: idx,
+            panelIndex: 0,
+            source: "ai" as const,
+          }));
+          setBookBubblesByPage((prev) => ({ ...prev, [p]: mapped }));
+          continue;
+        }
+
+        // Enquanto a IA analisa, disponibilizar detector local se o canvas já estiver pronto
+        const pageCanvas = pageCanvasesRef.current.get(p);
+        if (pageCanvas && pageCanvas.width > 40) {
+          const localRes = detectSpeechBubblesFromCanvas(pageCanvas, {
+            isCoverPage: false,
+          });
+          if (!cancelled && localRes.bubbles.length > 0) {
+            setBookBubblesByPage((prev) =>
+              prev[p]?.length ? prev : { ...prev, [p]: localRes.bubbles }
+            );
+          }
+        }
+
+        const aiData = await analyzePageWithAi(p, translateToPt, pageCanvas);
+        if (!cancelled && aiData) {
+          setBookBubblesByPage((prev) => ({ ...prev, [p]: aiData.bubbles }));
+        }
+      }
+    }
+
+    loadBookBubbles();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    loading,
+    error,
+    numPages,
+    zoomMode,
+    readerMode,
+    isDoublePage,
+    currentPage,
+    translateToPt,
+    source.id,
+    analyzePageWithAi,
+  ]);
+
+  // Modo Livro: recortar em alta definição o balão clicado quando exibindo imagem original
+  const showCrispBookTapped = Boolean(
+    bookTappedBubble?.bubble.text && crispTextMode
+  );
+
+  useEffect(() => {
+    if (
+      readerMode !== "book" ||
+      !bookTappedBubble ||
+      showCrispBookTapped ||
+      !bookTappedCanvasRef.current
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    async function drawBookBubbleCrop() {
+      const dst = bookTappedCanvasRef.current;
+      if (!dst || !bookTappedBubble) return;
+
+      let src = pageCanvasesRef.current.get(bookTappedBubble.pageNumber) || null;
+      if (!src || src.width < 100) {
+        src = document.createElement("canvas");
+        const ok = await drawPageToTargetCanvas(
+          bookTappedBubble.pageNumber,
+          src,
+          1400
+        );
+        if (!ok || cancelled) return;
+      }
+
+      const b = bookTappedBubble.bubble;
+      const padX = Math.max(0.012, b.w * 0.08);
+      const padY = Math.max(0.008, b.h * 0.08);
+      const rx = Math.max(0, b.x - padX);
+      const ry = Math.max(0, b.y - padY);
+      const rw = Math.min(1 - rx, b.w + padX * 2);
+      const rh = Math.min(1 - ry, b.h + padY * 2);
+
+      const sx = Math.max(0, Math.floor(rx * src.width));
+      const sy = Math.max(0, Math.floor(ry * src.height));
+      const sw = Math.max(16, Math.min(src.width - sx, Math.ceil(rw * src.width)));
+      const sh = Math.max(16, Math.min(src.height - sy, Math.ceil(rh * src.height)));
+
+      dst.width = sw;
+      dst.height = sh;
+      const ctx = dst.getContext("2d");
+      if (!ctx) return;
+
+      ctx.clearRect(0, 0, sw, sh);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+    }
+
+    drawBookBubbleCrop();
+    return () => {
+      cancelled = true;
+    };
+  }, [readerMode, bookTappedBubble, showCrispBookTapped, drawPageToTargetCanvas]);
+
+  // Modo Balões e Livro: resetar deslocamento de arraste ao mudar de balão ou página
   useEffect(() => {
     setPopoutOffset({ x: 0, y: 0 });
-  }, [currentPage, bubbleIndex, readerMode]);
+  }, [currentPage, bubbleIndex, bookTappedBubble, readerMode]);
 
   const handlePopoutPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
@@ -2200,13 +2369,322 @@ export function ComicBookReader({
           </div>
         )}
 
-        {/* MODO 1: Livro 3D (PageFlip) */}
+        {/* MODO 1: Livro 3D (PageFlip) + Zoom sob demanda ao clicar em qualquer balão */}
         {!loading && !error && !zoomMode && readerMode === "book" && (
           <div
             className="relative w-full h-full flex items-center justify-center"
+            onClick={() => {
+              if (bookTappedBubble) setBookTappedBubble(null);
+            }}
             onDoubleClick={() => setShowHud((h) => !h)}
           >
-            <div ref={bookContainerRef} className="hq-book-stage" />
+            <div className="relative flex items-center justify-center">
+              <div ref={bookContainerRef} className="hq-book-stage" />
+
+              {/* Overlay leve de balões clicáveis alinhado às páginas visíveis (não bloqueia o virar de página!) */}
+              {pageWidth > 0 && pageHeight > 0 && (
+                (() => {
+                  const stageW = isDoublePage ? pageWidth * 2 : pageWidth;
+                  const stageH = pageHeight;
+                  const visibleSlots: { pageNum: number; offsetX: number }[] = [];
+                  if (!isDoublePage) {
+                    if (currentPage > 1) {
+                      visibleSlots.push({ pageNum: currentPage, offsetX: 0 });
+                    }
+                  } else if (currentPage >= 2) {
+                    const leftP =
+                      currentPage % 2 === 0 ? currentPage : currentPage - 1;
+                    if (leftP > 1 && leftP <= numPages) {
+                      visibleSlots.push({ pageNum: leftP, offsetX: 0 });
+                    }
+                    if (leftP + 1 <= numPages) {
+                      visibleSlots.push({
+                        pageNum: leftP + 1,
+                        offsetX: pageWidth,
+                      });
+                    }
+                  }
+
+                  return (
+                    <div
+                      style={{ width: `${stageW}px`, height: `${stageH}px` }}
+                      className="pointer-events-none absolute inset-0 m-auto z-20"
+                    >
+                      {visibleSlots.map(({ pageNum, offsetX }) =>
+                        (bookBubblesByPage[pageNum] || []).map((b, idx) => {
+                          const isSelected =
+                            bookTappedBubble?.pageNumber === pageNum &&
+                            bookTappedBubble.bubble.index === b.index;
+                          return (
+                            <button
+                              key={`book-hit-${pageNum}-${idx}`}
+                              type="button"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBookTappedBubble((prev) =>
+                                  prev?.pageNumber === pageNum &&
+                                  prev.bubble.index === b.index
+                                    ? null
+                                    : { bubble: b, pageNumber: pageNum, offsetX }
+                                );
+                              }}
+                              style={{
+                                left: `${offsetX + b.x * pageWidth}px`,
+                                top: `${b.y * pageHeight}px`,
+                                width: `${Math.max(24, b.w * pageWidth)}px`,
+                                height: `${Math.max(20, b.h * pageHeight)}px`,
+                              }}
+                              aria-label={
+                                b.text
+                                  ? `Ampliar balão: ${b.text.slice(0, 40)}`
+                                  : `Ampliar balão ${idx + 1}`
+                              }
+                              title="Clique para dar zoom neste balão"
+                              className={`pointer-events-auto absolute rounded-xl cursor-pointer transition ${
+                                isSelected
+                                  ? "bg-amber-400/15 border border-amber-400/70"
+                                  : "bg-transparent hover:bg-amber-400/15 hover:border hover:border-amber-400/55"
+                              }`}
+                            />
+                          );
+                        })
+                      )}
+
+                      {/* Pop-Out do balão clicado no Modo Livro (idêntico ao Modo Balões: arrastável, cauda dinâmica, redimensionável!) */}
+                      {bookTappedBubble &&
+                        (() => {
+                          const b = bookTappedBubble.bubble;
+                          const offX = bookTappedBubble.offsetX;
+                          const rawW = b.w * pageWidth;
+                          const rawH = b.h * pageHeight;
+                          const maxW = Math.min(stageW * 0.9, pageWidth * 0.94);
+                          const maxH = stageH * 0.52;
+                          const baseScale = Math.max(
+                            1.55,
+                            Math.min(
+                              2.35,
+                              maxW / Math.max(rawW, 20),
+                              maxH / Math.max(rawH, 20)
+                            )
+                          );
+                          const targetScale = Math.max(
+                            0.85,
+                            baseScale * bubbleZoomFactor
+                          );
+                          const imgW = Math.min(
+                            maxW,
+                            Math.round(rawW * targetScale)
+                          );
+                          const imgH = Math.min(
+                            maxH,
+                            Math.round(rawH * targetScale)
+                          );
+
+                          const txtLen = b.text?.length || 0;
+                          const isLong = txtLen > 160;
+                          const isMedium = txtLen > 75 && txtLen <= 160;
+                          const baseBoxW = Math.min(
+                            pageWidth * (isLong ? 0.88 : 0.8),
+                            Math.max(isLong ? 235 : 175, imgW)
+                          );
+                          const boxW = showCrispBookTapped
+                            ? Math.min(
+                                stageW * 0.92,
+                                Math.max(
+                                  120,
+                                  Math.round(baseBoxW * bubbleZoomFactor)
+                                )
+                              )
+                            : imgW;
+                          const estMaxH = Math.round(
+                            stageH * Math.min(0.48, 0.36 * bubbleZoomFactor)
+                          );
+
+                          const centerX = offX + (b.x + b.w / 2) * pageWidth;
+                          const centerY = (b.y + b.h / 2) * pageHeight;
+                          const clampedLeft = Math.max(
+                            8,
+                            Math.min(
+                              stageW - boxW - 8,
+                              Math.round(centerX - boxW / 2)
+                            )
+                          );
+                          const clampedTop = Math.max(
+                            showHud ? 54 : 8,
+                            Math.min(
+                              stageH - Math.min(estMaxH, imgH) - 8,
+                              Math.round(centerY - Math.min(estMaxH, imgH) / 2)
+                            )
+                          );
+
+                          const finalLeft = clampedLeft + popoutOffset.x;
+                          const finalTop = clampedTop + popoutOffset.y;
+                          const estBoxH = Math.min(
+                            estMaxH,
+                            Math.max(46, Math.round(imgH * 0.85))
+                          );
+                          const bubbleCenterX = finalLeft + boxW / 2;
+                          const bubbleCenterY = finalTop + estBoxH / 2;
+
+                          const isNarration =
+                            b.kind === "narration" || b.shape === "caption";
+                          const isThought =
+                            b.kind === "thought" || b.shape === "cloud";
+
+                          const tailAnchorX =
+                            offX +
+                            (b.tailPoint ? b.tailPoint.x : b.x + b.w / 2) *
+                              pageWidth;
+                          const tailAnchorY =
+                            (b.tailPoint ? b.tailPoint.y : b.y + b.h) *
+                            pageHeight;
+
+                          const tdx = tailAnchorX - bubbleCenterX;
+                          const tdy = tailAnchorY - bubbleCenterY;
+                          const tDist = Math.hypot(tdx, tdy);
+                          const showTail =
+                            showCrispBookTapped && !isNarration && tDist > 18;
+                          const ux = tDist > 0 ? tdx / tDist : 0;
+                          const uy = tDist > 0 ? tdy / tDist : 1;
+                          const px = -uy;
+                          const py = ux;
+                          const baseSpread = Math.min(
+                            13,
+                            Math.max(7, boxW * 0.065)
+                          );
+                          const b1x = bubbleCenterX + px * baseSpread;
+                          const b1y = bubbleCenterY + py * baseSpread;
+                          const b2x = bubbleCenterX - px * baseSpread;
+                          const b2y = bubbleCenterY - py * baseSpread;
+
+                          const baseFontPx = isLong
+                            ? 10.5
+                            : isMedium
+                              ? 11.5
+                              : 12.5;
+                          const fontSizePx = Math.max(
+                            8.5,
+                            Math.min(
+                              18,
+                              +(baseFontPx * bubbleZoomFactor).toFixed(1)
+                            )
+                          );
+
+                          return (
+                            <>
+                              {showTail && (
+                                <svg
+                                  width={stageW}
+                                  height={stageH}
+                                  viewBox={`0 0 ${stageW} ${stageH}`}
+                                  className="pointer-events-none absolute inset-0 z-[24] overflow-visible"
+                                >
+                                  {isThought ? (
+                                    [0.42, 0.66, 0.86].map((t, i) => (
+                                      <circle
+                                        key={i}
+                                        cx={bubbleCenterX + tdx * t}
+                                        cy={bubbleCenterY + tdy * t}
+                                        r={7 - i * 2}
+                                        fill="rgba(255,255,255,0.95)"
+                                        stroke="#18181b"
+                                        strokeWidth="2"
+                                      />
+                                    ))
+                                  ) : (
+                                    <>
+                                      <polygon
+                                        points={`${b1x.toFixed(1)},${b1y.toFixed(1)} ${tailAnchorX.toFixed(1)},${tailAnchorY.toFixed(1)} ${b2x.toFixed(1)},${b2y.toFixed(1)}`}
+                                        fill="rgba(255,255,255,0.96)"
+                                        stroke={
+                                          b.kind === "shout" ||
+                                          b.shape === "burst"
+                                            ? "#dc2626"
+                                            : "#09090b"
+                                        }
+                                        strokeWidth="2.2"
+                                        strokeLinejoin="round"
+                                      />
+                                      <circle
+                                        cx={tailAnchorX}
+                                        cy={tailAnchorY}
+                                        r={2.5}
+                                        fill={
+                                          b.kind === "shout" ||
+                                          b.shape === "burst"
+                                            ? "#dc2626"
+                                            : "#09090b"
+                                        }
+                                      />
+                                    </>
+                                  )}
+                                </svg>
+                              )}
+
+                              <div
+                                onPointerDown={handlePopoutPointerDown}
+                                onPointerMove={handlePopoutPointerMove}
+                                onPointerUp={handlePopoutPointerUp}
+                                onPointerCancel={handlePopoutPointerUp}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onTouchStart={(e) => e.stopPropagation()}
+                                onTouchEnd={(e) => e.stopPropagation()}
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setPopoutOffset({ x: 0, y: 0 });
+                                }}
+                                style={{
+                                  left: `${finalLeft}px`,
+                                  top: `${finalTop}px`,
+                                  width: `${boxW}px`,
+                                  ...(showCrispBookTapped
+                                    ? { maxHeight: `${estMaxH}px` }
+                                    : { height: `${imgH}px` }),
+                                }}
+                                title="Arraste para mover o balão (duplo toque centraliza, toque fora fecha)"
+                                className={
+                                  showCrispBookTapped
+                                    ? `hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-[25] overflow-y-auto text-center tracking-tight ${
+                                        b.shape === "oval" ||
+                                        (!b.shape && b.kind === "speech")
+                                          ? isLong
+                                            ? "px-4 py-2 leading-tight"
+                                            : "px-5 py-3 leading-snug"
+                                          : isLong
+                                            ? "px-2.5 py-1.5 leading-tight"
+                                            : isMedium
+                                              ? "px-3 py-2 leading-snug"
+                                              : "px-3.5 py-2.5 leading-snug"
+                                      } ${getBubbleShapeClasses(b)}`
+                                    : "hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-[25]"
+                                }
+                              >
+                                {showCrispBookTapped ? (
+                                  <span
+                                    style={{ fontSize: `${fontSizePx}px` }}
+                                    className="block break-words"
+                                  >
+                                    {b.text}
+                                  </span>
+                                ) : (
+                                  <canvas
+                                    ref={bookTappedCanvasRef}
+                                    className="w-full h-full block object-contain rounded-xl pointer-events-none"
+                                  />
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
 
             {/* Zonas laterais sutis de toque rápido (ler com 1 mão) */}
             <button
@@ -3190,6 +3668,100 @@ export function ComicBookReader({
               : "opacity-0 translate-y-full pointer-events-none"
           }`}
         >
+          {/* Controles do balão clicado no Modo Livro (iguais ao Modo Balões!) */}
+          {!zoomMode && readerMode === "book" && bookTappedBubble && (
+            <div className="max-w-2xl mx-auto mb-2.5 flex items-center justify-center flex-wrap gap-1.5">
+              <div className="inline-flex items-center rounded-full bg-zinc-900/90 border border-zinc-700 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBubbleZoomFactor((z) =>
+                      Math.max(0.6, +(z - 0.15).toFixed(2))
+                    );
+                  }}
+                  disabled={bubbleZoomFactor <= 0.6}
+                  className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
+                  title="Diminuir tamanho do balão"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBubbleZoomFactor(1);
+                    setPopoutOffset({ x: 0, y: 0 });
+                  }}
+                  className="px-1.5 py-1 text-[10px] font-semibold text-zinc-300 border-x border-zinc-700/80"
+                  title="Resetar tamanho e posição"
+                >
+                  {Math.round(bubbleZoomFactor * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBubbleZoomFactor((z) =>
+                      Math.min(1.45, +(z + 0.15).toFixed(2))
+                    );
+                  }}
+                  disabled={bubbleZoomFactor >= 1.45}
+                  className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
+                  title="Aumentar tamanho do balão"
+                >
+                  +
+                </button>
+              </div>
+
+              {bookTappedBubble.bubble.text && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCrispTextMode((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                    crispTextMode
+                      ? "bg-amber-500 border-amber-400 text-zinc-950"
+                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                  }`}
+                >
+                  <Type className="w-3.5 h-3.5" />
+                  <span>{crispTextMode ? "Texto IA" : "Original"}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTranslateToPt((prev) => !prev);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                  translateToPt
+                    ? "bg-emerald-600 border-emerald-500 text-white"
+                    : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                }`}
+              >
+                <Languages className="w-3.5 h-3.5" />
+                <span>PT</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBookTappedBubble(null);
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-700 text-[11px] font-semibold text-zinc-200 active:scale-95"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Fechar</span>
+              </button>
+            </div>
+          )}
+
           {/* Barra de controles IA para Modos Quadros e Balões (posicionada no rodapé para nunca cobrir o topo da página!) */}
           {!zoomMode && isGuidedMode && (
             <div className="max-w-2xl mx-auto mb-2.5 flex items-center justify-center flex-wrap gap-1.5">
