@@ -21,6 +21,7 @@ import {
   MessageSquareText,
   Minimize2,
   ScrollText,
+  Settings,
   Sparkles,
   Star,
   Type,
@@ -175,6 +176,7 @@ export function ComicBookReader({
   const [bubbleIndex, setBubbleIndex] = useState(0);
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
   const [bubbleListOpen, setBubbleListOpen] = useState(false);
+  const [modeSettingsOpen, setModeSettingsOpen] = useState(false);
   const [dragItemIndex, setDragItemIndex] = useState<number | null>(null);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiPreloadProgress, setAiPreloadProgress] = useState<{
@@ -197,7 +199,7 @@ export function ComicBookReader({
     offsetX: number;
   } | null>(null);
   const [bookBubbleAiLoading, setBookBubbleAiLoading] = useState(false);
-  const [translateToPt, setTranslateToPt] = useState(false);
+  const [translateToPt, setTranslateToPt] = useState(true);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
     null
@@ -3760,109 +3762,156 @@ export function ComicBookReader({
               : "opacity-0 translate-y-full pointer-events-none"
           }`}
         >
-          {/* Controles do balão clicado no Modo Livro (iguais ao Modo Balões!) */}
-          {!zoomMode && readerMode === "book" && bookTappedBubble && (
-            <div className="max-w-2xl mx-auto mb-2.5 flex items-center justify-center flex-wrap gap-1.5">
-              <div className="inline-flex items-center rounded-full bg-zinc-900/90 border border-zinc-700 overflow-hidden">
+          {/* Popover de Configurações do Modo (acionado pela engrenagem) */}
+          {!zoomMode && modeSettingsOpen && (isGuidedMode || bookTappedBubble) && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-sm mx-auto mb-2.5 rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700/90 shadow-2xl p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
+                <span className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+                  <Settings className="w-3.5 h-3.5 text-amber-400" />
+                  Configurações do Modo
+                </span>
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleZoomFactor((z) =>
-                      Math.max(0.6, +(z - 0.15).toFixed(2))
-                    );
-                  }}
-                  disabled={bubbleZoomFactor <= 0.6}
-                  className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
-                  title="Diminuir tamanho do balão"
+                  onClick={() => setModeSettingsOpen(false)}
+                  className="text-zinc-400 hover:text-white"
+                  aria-label="Fechar configurações do modo"
                 >
-                  −
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleZoomFactor(1);
-                    setPopoutOffset({ x: 0, y: 0 });
-                  }}
-                  className="px-1.5 py-1 text-[10px] font-semibold text-zinc-300 border-x border-zinc-700/80"
-                  title="Resetar tamanho e posição"
-                >
-                  {Math.round(bubbleZoomFactor * 100)}%
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleZoomFactor((z) =>
-                      Math.min(1.45, +(z + 0.15).toFixed(2))
-                    );
-                  }}
-                  disabled={bubbleZoomFactor >= 1.45}
-                  className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
-                  title="Aumentar tamanho do balão"
-                >
-                  +
+                  <X className="w-4 h-4" />
                 </button>
               </div>
 
-              {bookBubbleAiLoading && !bookTappedBubble.bubble.text && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-amber-500/35 text-[11px] font-semibold text-amber-300">
-                  <Sparkles className="w-3 h-3 animate-pulse" />
-                  <span>IA lendo texto...</span>
+              {/* Idioma PT-BR (padrão ativado) */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-zinc-300">
+                  Tradução automática
                 </span>
-              )}
-
-              {bookTappedBubble.bubble.text && (
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCrispTextMode((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
+                  onClick={() => setTranslateToPt((prev) => !prev)}
+                  className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-bold transition active:scale-95 ${
+                    translateToPt
+                      ? "bg-emerald-600 border-emerald-500 text-white"
+                      : "bg-zinc-900 border-zinc-700 text-zinc-300"
+                  }`}
+                >
+                  <Languages className="w-3.5 h-3.5" />
+                  <span>{translateToPt ? "PT-BR (Ativo)" : "Original"}</span>
+                </button>
+              </div>
+
+              {/* Estilo do balão: Texto IA vs Original */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-zinc-300">Exibição do balão</span>
+                <button
+                  type="button"
+                  onClick={() => setCrispTextMode((v) => !v)}
+                  className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-bold transition active:scale-95 ${
                     crispTextMode
                       ? "bg-amber-500 border-amber-400 text-zinc-950"
-                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
+                      : "bg-zinc-900 border-zinc-700 text-zinc-200"
                   }`}
                 >
                   <Type className="w-3.5 h-3.5" />
                   <span>{crispTextMode ? "Texto IA" : "Original"}</span>
                 </button>
+              </div>
+
+              {/* Tamanho do balão (Modo Balões ou balão clicado no Modo Livro) */}
+              {(readerMode === "bubble" || readerMode === "book") && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-zinc-300">
+                    Tamanho do balão
+                  </span>
+                  <div className="inline-flex items-center rounded-full bg-zinc-900 border border-zinc-700 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBubbleZoomFactor((z) =>
+                          Math.max(0.6, +(z - 0.15).toFixed(2))
+                        )
+                      }
+                      disabled={bubbleZoomFactor <= 0.6}
+                      className="px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-xs font-bold"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBubbleZoomFactor(1);
+                        setPopoutOffset({ x: 0, y: 0 });
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold text-zinc-200 border-x border-zinc-700"
+                      title="Resetar tamanho e posição"
+                    >
+                      {Math.round(bubbleZoomFactor * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBubbleZoomFactor((z) =>
+                          Math.min(1.45, +(z + 0.15).toFixed(2))
+                        )
+                      }
+                      disabled={bubbleZoomFactor >= 1.45}
+                      className="px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-xs font-bold"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
               )}
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setTranslateToPt((prev) => !prev);
-                }}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                  translateToPt
-                    ? "bg-emerald-600 border-emerald-500 text-white"
-                    : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
-                }`}
-              >
-                <Languages className="w-3.5 h-3.5" />
-                <span>PT</span>
-              </button>
+              {/* Modo Quadros: sobrepor todos os balões IA no quadro */}
+              {readerMode === "panel" && currentPage > 1 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-zinc-300">
+                    Mostrar todos os balões no quadro
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPanelBubbleOverlay((v) => !v)}
+                    className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-bold transition active:scale-95 ${
+                      panelBubbleOverlay
+                        ? "bg-amber-500 border-amber-400 text-zinc-950"
+                        : "bg-zinc-900 border-zinc-700 text-zinc-300"
+                    }`}
+                  >
+                    <MessageSquareText className="w-3.5 h-3.5" />
+                    <span>{panelBubbleOverlay ? "Ativado" : "Desativado"}</span>
+                  </button>
+                </div>
+              )}
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setBookTappedBubble(null);
-                }}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-700 text-[11px] font-semibold text-zinc-200 active:scale-95"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Fechar</span>
-              </button>
+              {/* Editar Ordem dos Quadros ou Balões */}
+              {isGuidedMode &&
+                (readerMode === "panel"
+                  ? panels.length > 0
+                  : bubbles.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModeSettingsOpen(false);
+                      setBubbleListOpen((v) => !v);
+                    }}
+                    className="w-full flex items-center justify-center gap-1.5 h-8 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-zinc-100 transition active:scale-95"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5 text-red-400" />
+                    <span>
+                      {readerMode === "panel"
+                        ? "Ver / Reordenar Quadros"
+                        : "Ver / Reordenar Balões"}
+                    </span>
+                  </button>
+                )}
             </div>
           )}
 
-          {/* Barra de controles IA para Modos Quadros e Balões (posicionada no rodapé para nunca cobrir o topo da página!) */}
-          {!zoomMode && isGuidedMode && (
+          {/* Barra limpa no rodapé: apenas IA XX/XX • Página inteira • Engrenagem */}
+          {!zoomMode && (isGuidedMode || bookTappedBubble) && (
             <div className="max-w-2xl mx-auto mb-2.5 flex items-center justify-center flex-wrap gap-1.5">
               {aiPreloadProgress.total > 0 && (
                 <span
@@ -3881,154 +3930,77 @@ export function ComicBookReader({
                     }`}
                   />
                   <span>
-                    {aiPreloadProgress.done >= aiPreloadProgress.total
-                      ? `IA pronta (${aiPreloadProgress.total}/${aiPreloadProgress.total})`
-                      : `IA ${aiPreloadProgress.done}/${aiPreloadProgress.total}`}
+                    IA {aiPreloadProgress.done}/{aiPreloadProgress.total}
                   </span>
                 </span>
               )}
 
-              {readerMode === "bubble" && activeBubble && !aiAnalyzing && (
-                <div className="inline-flex items-center rounded-full bg-zinc-900/90 border border-zinc-700 overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setBubbleZoomFactor((z) =>
-                        Math.max(0.6, +(z - 0.15).toFixed(2))
-                      );
-                    }}
-                    disabled={bubbleZoomFactor <= 0.6}
-                    className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
-                    title="Diminuir tamanho do balão"
-                    aria-label="Diminuir tamanho do balão"
-                  >
-                    −
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setBubbleZoomFactor(1);
-                      setPopoutOffset({ x: 0, y: 0 });
-                    }}
-                    className="px-1.5 py-1 text-[10px] font-semibold text-zinc-300 border-x border-zinc-700/80"
-                    title="Resetar tamanho e posição do balão"
-                  >
-                    {Math.round(bubbleZoomFactor * 100)}%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setBubbleZoomFactor((z) =>
-                        Math.min(1.45, +(z + 0.15).toFixed(2))
-                      );
-                    }}
-                    disabled={bubbleZoomFactor >= 1.45}
-                    className="px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-35 text-[11px] font-bold"
-                    title="Aumentar tamanho do balão"
-                    aria-label="Aumentar tamanho do balão"
-                  >
-                    +
-                  </button>
-                </div>
-              )}
+              {readerMode === "book" &&
+                bookBubbleAiLoading &&
+                bookTappedBubble &&
+                !bookTappedBubble.bubble.text && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
+                    <Sparkles className="w-3 h-3 animate-pulse" />
+                    <span>IA lendo...</span>
+                  </span>
+                )}
 
-              {readerMode === "bubble" && activeBubble?.text && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCrispTextMode((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                    crispTextMode
-                      ? "bg-amber-500 border-amber-400 text-zinc-950"
-                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
-                  }`}
-                  title="Alternar entre texto nítido reescrito pela IA e imagem original"
-                >
-                  <Type className="w-3.5 h-3.5" />
-                  <span>{crispTextMode ? "Texto IA" : "Original"}</span>
-                </button>
-              )}
-
-              {readerMode === "panel" && currentPage > 1 && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setPanelBubbleOverlay((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                    panelBubbleOverlay
-                      ? "bg-amber-500 border-amber-400 text-zinc-950"
-                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
-                  }`}
-                  title="Exibir todos os balões reescritos pela IA sobre o quadro"
-                >
-                  <MessageSquareText className="w-3.5 h-3.5" />
-                  <span>Balões IA</span>
-                </button>
-              )}
-
-              {currentPage > 1 && !aiAnalyzing && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setTranslateToPt((prev) => !prev);
-                  }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                    translateToPt
-                      ? "bg-emerald-600 border-emerald-500 text-white"
-                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
-                  }`}
-                  title="Traduzir balões em inglês para Português (PT-BR)"
-                >
-                  <Languages className="w-3.5 h-3.5" />
-                  <span>PT</span>
-                </button>
-              )}
-
-              {(readerMode === "panel" ? panels.length > 0 : bubbles.length > 0) &&
+              {isGuidedMode &&
+                (readerMode === "panel" || bubbles.length > 0) &&
                 !aiAnalyzing && (
                   <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setBubbleListOpen((v) => !v);
+                      setBubbleFocus(null);
+                      setBubbleListOpen(false);
+                      setModeSettingsOpen(false);
+                      setBubbleFullPageView((v) => !v);
                     }}
                     className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                      bubbleListOpen
+                      bubbleFullPageView
                         ? "bg-red-600 border-red-500 text-white"
                         : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
                     }`}
-                    title={
-                      readerMode === "panel"
-                        ? "Ver lista e ordem dos quadros"
-                        : "Ver lista e ordem dos balões"
-                    }
+                    title="Ver página inteira com numeração"
                   >
-                    <ListOrdered className="w-3.5 h-3.5" />
-                    <span>Ordem</span>
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>
+                      {bubbleFullPageView ? "Voltar" : "Página inteira"}
+                    </span>
                   </button>
                 )}
 
-              {(readerMode === "panel" || bubbles.length > 0) && !aiAnalyzing && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBubbleListOpen(false);
+                  setModeSettingsOpen((v) => !v);
+                }}
+                className={`flex items-center justify-center w-8 h-7 rounded-full border transition active:scale-95 ${
+                  modeSettingsOpen
+                    ? "bg-amber-500 border-amber-400 text-zinc-950"
+                    : "bg-zinc-900/90 border-zinc-700 text-zinc-200 hover:text-white"
+                }`}
+                title="Configurações do modo (PT-BR, Texto IA, Tamanho, Ordem)"
+                aria-label="Configurações do modo"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+
+              {readerMode === "book" && bookTappedBubble && (
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setBubbleFocus(null);
-                    setBubbleListOpen(false);
-                    setBubbleFullPageView((v) => !v);
+                    setModeSettingsOpen(false);
+                    setBookTappedBubble(null);
                   }}
-                  className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition active:scale-95 ${
-                    bubbleFullPageView
-                      ? "bg-red-600 border-red-500 text-white"
-                      : "bg-zinc-900/90 border-zinc-700 text-zinc-200"
-                  }`}
-                  title="Ver página inteira com numeração"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-700 text-[11px] font-semibold text-zinc-200 active:scale-95"
                 >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>{bubbleFullPageView ? "Voltar" : "Página inteira"}</span>
+                  <X className="w-3.5 h-3.5" />
+                  <span>Fechar</span>
                 </button>
               )}
             </div>
