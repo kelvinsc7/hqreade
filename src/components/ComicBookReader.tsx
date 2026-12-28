@@ -196,6 +196,7 @@ export function ComicBookReader({
     pageNumber: number;
     offsetX: number;
   } | null>(null);
+  const [bookBubbleAiLoading, setBookBubbleAiLoading] = useState(false);
   const [translateToPt, setTranslateToPt] = useState(false);
   const [panelRendering, setPanelRendering] = useState(false);
   const [bubbleFocus, setBubbleFocus] = useState<{ x: number; y: number } | null>(
@@ -1626,9 +1627,42 @@ export function ComicBookReader({
   // Modo Livro: limpar balão ampliado ao trocar de página/modo/zoom
   useEffect(() => {
     setBookTappedBubble(null);
-  }, [currentPage, readerMode, zoomMode, translateToPt]);
+    setBookBubbleAiLoading(false);
+  }, [currentPage, readerMode, zoomMode]);
 
-  // Modo Livro: carregar balões da(s) página(s) visíveis para clique direto em qualquer balão pequeno!
+  // Helper para casar um balão clicado com o balão equivalente da IA (por centro mais próximo)
+  const findMatchingAiBubble = useCallback(
+    (target: BubbleBox, candidates: BubbleBox[]): BubbleBox | null => {
+      if (candidates.length === 0) return null;
+      const tcx = target.x + target.w / 2;
+      const tcy = target.y + target.h / 2;
+
+      // 1º: algum balão IA que contenha o centro do balão clicado
+      const containing = candidates.find(
+        (c) =>
+          tcx >= c.x - 0.02 &&
+          tcx <= c.x + c.w + 0.02 &&
+          tcy >= c.y - 0.02 &&
+          tcy <= c.y + c.h + 0.02
+      );
+      if (containing) return containing;
+
+      // 2º: balão IA com centro mais próximo (até 18% da página)
+      let best: BubbleBox | null = null;
+      let bestDist = 0.18;
+      for (const c of candidates) {
+        const d = Math.hypot(c.x + c.w / 2 - tcx, c.y + c.h / 2 - tcy);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
+        }
+      }
+      return best;
+    },
+    []
+  );
+
+  // Modo Livro: carregar balões IA da(s) página(s) visíveis e atualizar automaticamente balão aberto!
   useEffect(() => {
     if (
       loading ||
@@ -1650,13 +1684,23 @@ export function ComicBookReader({
       if (leftP + 1 <= numPages) visiblePages.push(leftP + 1);
     }
 
+    const applyAiBubblesForPage = (p: number, aiBubbles: BubbleBox[]) => {
+      setBookBubblesByPage((prev) => ({ ...prev, [p]: aiBubbles }));
+      // Se o usuário já clicou em um balão nesta página (ex: local ou idioma anterior), atualizar ao vivo para Texto IA!
+      setBookTappedBubble((prev) => {
+        if (!prev || prev.pageNumber !== p) return prev;
+        const upgraded = findMatchingAiBubble(prev.bubble, aiBubbles);
+        return upgraded ? { ...prev, bubble: upgraded } : prev;
+      });
+    };
+
     async function loadBookBubbles() {
       for (const p of visiblePages) {
         if (cancelled) return;
         const aiKey = `${source.id}:${p}:${translateToPt ? "pt" : "orig"}`;
         const memHit = aiPageCacheRef.current.get(aiKey);
         if (memHit) {
-          setBookBubblesByPage((prev) => ({ ...prev, [p]: memHit.bubbles }));
+          applyAiBubblesForPage(p, memHit.bubbles);
           continue;
         }
         const diskHit = getCachedAiPage(source.id, p, translateToPt);
@@ -1667,7 +1711,7 @@ export function ComicBookReader({
             panelIndex: 0,
             source: "ai" as const,
           }));
-          setBookBubblesByPage((prev) => ({ ...prev, [p]: mapped }));
+          applyAiBubblesForPage(p, mapped);
           continue;
         }
 
@@ -1679,14 +1723,16 @@ export function ComicBookReader({
           });
           if (!cancelled && localRes.bubbles.length > 0) {
             setBookBubblesByPage((prev) =>
-              prev[p]?.length ? prev : { ...prev, [p]: localRes.bubbles }
+              prev[p]?.some((item) => item.source === "ai")
+                ? prev
+                : { ...prev, [p]: localRes.bubbles }
             );
           }
         }
 
         const aiData = await analyzePageWithAi(p, translateToPt, pageCanvas);
         if (!cancelled && aiData) {
-          setBookBubblesByPage((prev) => ({ ...prev, [p]: aiData.bubbles }));
+          applyAiBubblesForPage(p, aiData.bubbles);
         }
       }
     }
@@ -1706,7 +1752,58 @@ export function ComicBookReader({
     translateToPt,
     source.id,
     analyzePageWithAi,
+    findMatchingAiBubble,
   ]);
+
+  // Ao clicar em um balão no Modo Livro: se ainda não tiver texto IA, buscar IA imediatamente e atualizar ao vivo!
+  const handleBookBubbleClick = useCallback(
+    async (b: BubbleBox, pageNum: number, offsetX: number) => {
+      if (
+        bookTappedBubble?.pageNumber === pageNum &&
+        bookTappedBubble.bubble.index === b.index
+      ) {
+        setBookTappedBubble(null);
+        setBookBubbleAiLoading(false);
+        return;
+      }
+
+      setBookTappedBubble({ bubble: b, pageNumber: pageNum, offsetX });
+
+      if (!b.text) {
+        setBookBubbleAiLoading(true);
+        try {
+          const pageCanvas = pageCanvasesRef.current.get(pageNum);
+          const aiData = await analyzePageWithAi(
+            pageNum,
+            translateToPt,
+            pageCanvas
+          );
+          if (aiData && aiData.bubbles.length > 0) {
+            setBookBubblesByPage((prev) => ({
+              ...prev,
+              [pageNum]: aiData.bubbles,
+            }));
+            const upgraded = findMatchingAiBubble(b, aiData.bubbles);
+            if (upgraded) {
+              setBookTappedBubble((prev) =>
+                prev && prev.pageNumber === pageNum
+                  ? { ...prev, bubble: upgraded }
+                  : prev
+              );
+            }
+          }
+        } finally {
+          setBookBubbleAiLoading(false);
+        }
+      }
+    },
+    [
+      bookTappedBubble,
+      analyzePageWithAi,
+      translateToPt,
+      findMatchingAiBubble,
+    ]
+  );
 
   // Modo Livro: recortar em alta definição o balão clicado quando exibindo imagem original
   const showCrispBookTapped = Boolean(
@@ -2424,12 +2521,7 @@ export function ComicBookReader({
                               onTouchStart={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setBookTappedBubble((prev) =>
-                                  prev?.pageNumber === pageNum &&
-                                  prev.bubble.index === b.index
-                                    ? null
-                                    : { bubble: b, pageNumber: pageNum, offsetX }
-                                );
+                                handleBookBubbleClick(b, pageNum, offsetX);
                               }}
                               style={{
                                 left: `${offsetX + b.x * pageWidth}px`,
@@ -3713,6 +3805,13 @@ export function ComicBookReader({
                   +
                 </button>
               </div>
+
+              {bookBubbleAiLoading && !bookTappedBubble.bubble.text && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-amber-500/35 text-[11px] font-semibold text-amber-300">
+                  <Sparkles className="w-3 h-3 animate-pulse" />
+                  <span>IA lendo texto...</span>
+                </span>
+              )}
 
               {bookTappedBubble.bubble.text && (
                 <button
