@@ -1,4 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  getCachedAiPageFromRedis,
+  saveCachedAiPageToRedis,
+} from "@/lib/aiRedisCache";
 
 const GEMINI_MODELS: { id: string; timeoutMs: number }[] = [
   { id: "gemini-flash-lite-latest", timeoutMs: 7000 },
@@ -60,7 +64,30 @@ export async function POST(request: NextRequest) {
       imageBase64?: string;
       mimeType?: string;
       translateToPt?: boolean;
+      comicId?: string;
+      pageNumber?: number;
     };
+
+    const translateToPt = Boolean(body.translateToPt);
+    const lang = translateToPt ? "pt" : "orig";
+
+    // Cache compartilhado na nuvem (Upstash Redis): se esta página já foi analisada em qualquer aparelho, retorna na hora sem gastar Gemini!
+    if (body.comicId && body.pageNumber && body.pageNumber > 1) {
+      const cloudHit = await getCachedAiPageFromRedis(
+        body.comicId,
+        lang,
+        body.pageNumber
+      );
+      if (cloudHit && Array.isArray(cloudHit.bubbles)) {
+        return NextResponse.json({
+          panels: Array.isArray(cloudHit.panels) ? cloudHit.panels : [],
+          bubbles: cloudHit.bubbles,
+          model: "redis-cache",
+          source: "ai",
+          cached: true,
+        });
+      }
+    }
 
     if (!body.imageBase64 || body.imageBase64.length < 100) {
       return NextResponse.json(
@@ -70,7 +97,6 @@ export async function POST(request: NextRequest) {
     }
 
     const mimeType = body.mimeType || "image/jpeg";
-    const translateToPt = Boolean(body.translateToPt);
 
     const prompt = [
       "You are an expert comic book lettering and panel-layout analyzer.",
@@ -301,11 +327,20 @@ export async function POST(request: NextRequest) {
           });
         }
 
+        // Salvar permanentemente no cache Upstash Redis para nunca mais precisar analisar esta página de novo!
+        if (body.comicId && body.pageNumber && body.pageNumber > 1) {
+          await saveCachedAiPageToRedis(body.comicId, lang, body.pageNumber, {
+            panels,
+            bubbles,
+          });
+        }
+
         return NextResponse.json({
           panels,
           bubbles,
           model: model.id,
           source: "ai",
+          cached: false,
         });
       } catch (attemptErr) {
         clearTimeout(timer);

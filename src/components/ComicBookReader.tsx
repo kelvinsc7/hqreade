@@ -903,6 +903,8 @@ export function ComicBookReader({
               imageBase64,
               mimeType: "image/jpeg",
               translateToPt: translatePt,
+              comicId: source.id,
+              pageNumber,
             }),
           });
 
@@ -998,7 +1000,7 @@ export function ComicBookReader({
     let cancelled = false;
     const totalAnalyzable = numPages - 1; // Páginas 2..numPages (pág 1 é capa)
 
-    // Hidratar progresso inicial a partir do cache persistente
+    // Hidratar progresso inicial a partir do cache local + cache permanente da nuvem (Upstash Redis)!
     const alreadyCachedPages = new Set(
       getCachedAiPageNumbers(source.id, translateToPt).filter(
         (p) => p >= 2 && p <= numPages
@@ -1009,24 +1011,95 @@ export function ComicBookReader({
       total: totalAnalyzable,
     });
 
-    if (alreadyCachedPages.size >= totalAnalyzable) {
-      return;
-    }
+    async function hydrateCloudAndPreload() {
+      // 1º: Buscar de uma só vez todas as páginas já analisadas na nuvem (~30ms, ZERO chamadas ao Gemini!)
+      try {
+        const lang = translateToPt ? "pt" : "orig";
+        const cacheRes = await fetch(
+          `/api/ai/cache?comicId=${encodeURIComponent(source.id)}&lang=${lang}`,
+          { cache: "no-store" }
+        );
+        if (cacheRes.ok && !cancelled) {
+          const cacheJson = (await cacheRes.json()) as {
+            pages?: Record<
+              string,
+              {
+                bubbles?: {
+                  x: number;
+                  y: number;
+                  w: number;
+                  h: number;
+                  text: string;
+                  kind?: "speech" | "thought" | "narration" | "shout";
+                  shape?: BubbleShape;
+                  tailPoint?: { x: number; y: number };
+                  index: number;
+                }[];
+                panels?: {
+                  x: number;
+                  y: number;
+                  w: number;
+                  h: number;
+                  index: number;
+                }[];
+              }
+            >;
+          };
 
-    // Ordenar fila a partir da página atual para frente, depois voltando às anteriores
-    const startPage = Math.max(2, Math.min(currentPageRef.current, numPages));
-    const queue: number[] = [];
-    for (let p = startPage; p <= numPages; p++) {
-      if (!alreadyCachedPages.has(p)) queue.push(p);
-    }
-    for (let p = 2; p < startPage; p++) {
-      if (!alreadyCachedPages.has(p)) queue.push(p);
-    }
+          const cloudPages = cacheJson.pages || {};
+          for (const [pageStr, entry] of Object.entries(cloudPages)) {
+            const pNum = Number(pageStr);
+            if (!Number.isFinite(pNum) || pNum < 2 || pNum > numPages) continue;
+            if (!entry || !Array.isArray(entry.bubbles)) continue;
 
-    const CONCURRENCY = 1;
-    let cursor = 0;
+            const aiKey = `${source.id}:${pNum}:${lang}`;
+            const mappedBubbles: BubbleBox[] = entry.bubbles.map((b, idx) => ({
+              ...b,
+              index: idx,
+              panelIndex: 0,
+              source: "ai" as const,
+            }));
+            const mappedPanels: PanelBox[] = Array.isArray(entry.panels)
+              ? entry.panels.map((p, idx) => ({ ...p, index: idx }))
+              : [];
 
-    async function worker() {
+            aiPageCacheRef.current.set(aiKey, {
+              bubbles: mappedBubbles,
+              panels: mappedPanels,
+            });
+            saveCachedAiPage(source.id, pNum, translateToPt, {
+              bubbles: entry.bubbles,
+              panels: Array.isArray(entry.panels) ? entry.panels : [],
+            });
+            alreadyCachedPages.add(pNum);
+          }
+
+          if (!cancelled) {
+            setAiPreloadProgress({
+              done: alreadyCachedPages.size,
+              total: totalAnalyzable,
+            });
+          }
+        }
+      } catch {
+        // Seguir normalmente com cache local se offline
+      }
+
+      if (cancelled || alreadyCachedPages.size >= totalAnalyzable) {
+        return;
+      }
+
+      // 2º: Analisar apenas as páginas que ainda NÃO existem nem no cache local nem na nuvem!
+      const startPage = Math.max(2, Math.min(currentPageRef.current, numPages));
+      const queue: number[] = [];
+      for (let p = startPage; p <= numPages; p++) {
+        if (!alreadyCachedPages.has(p)) queue.push(p);
+      }
+      for (let p = 2; p < startPage; p++) {
+        if (!alreadyCachedPages.has(p)) queue.push(p);
+      }
+
+      let cursor = 0;
       while (!cancelled && !aiAuthFailedRef.current) {
         const now = Date.now();
         if (aiRateLimitUntilRef.current > now) {
@@ -1056,13 +1129,9 @@ export function ComicBookReader({
       }
     }
 
-    // Aguardar 350ms para priorizar a renderização inicial da página visível
     const startTimer = setTimeout(() => {
-      if (cancelled) return;
-      for (let i = 0; i < CONCURRENCY; i++) {
-        worker();
-      }
-    }, 350);
+      if (!cancelled) hydrateCloudAndPreload();
+    }, 200);
 
     return () => {
       cancelled = true;
