@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  BarChart3,
   BookMarked,
   BookOpen,
   Check,
@@ -44,7 +45,10 @@ import {
   ReadingProgress,
 } from "@/lib/drive";
 import {
+  CustomAiSaga,
   getComicRatings,
+  getComicSummaries,
+  getCustomAiSagas,
   getFavorites,
   getReadComicIds,
   getReadingProgressList,
@@ -56,6 +60,7 @@ import {
   removeComicRating,
   removeReadingProgress,
   saveApiKey,
+  SavedComicSummary,
   saveGeminiKey,
   saveRootFolderId,
   saveSagasSheetId,
@@ -71,6 +76,7 @@ import { fetchWithProgress } from "@/lib/comicArchive";
 import { ComicBookReader, ComicSource } from "@/components/ComicBookReader";
 import { SagasView } from "@/components/SagasView";
 import { CatalogBrowser } from "@/components/CatalogBrowser";
+import { ProfileStatsView } from "@/components/ProfileStatsView";
 import type { CatalogFile, CatalogSeries, MatchedCatalogIssue } from "@/lib/catalog";
 import type { SearchResultFolder } from "@/app/api/drive/search/route";
 
@@ -101,6 +107,9 @@ const QUICK_SEARCH_TAGS = [
 export function HqLibrary() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("library");
   const [libraryView, setLibraryView] = useState<"catalog" | "drive">("catalog");
+  const [favoritesView, setFavoritesView] = useState<"favorites" | "stats">(
+    "stats"
+  );
 
   const [apiKey, setApiKey] = useState("");
   const [geminiApiKey, setGeminiApiKey] = useState("");
@@ -121,6 +130,8 @@ export function HqLibrary() {
   const [readIds, setReadIds] = useState<string[]>([]);
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
   const [ratings, setRatings] = useState<ComicRating[]>([]);
+  const [summaries, setSummaries] = useState<SavedComicSummary[]>([]);
+  const [customSagas, setCustomSagas] = useState<CustomAiSaga[]>([]);
   const [offlineComics, setOfflineComics] = useState<OfflineComicMeta[]>([]);
   const [downloadingMap, setDownloadingMap] = useState<Record<string, number>>(
     {}
@@ -153,6 +164,8 @@ export function HqLibrary() {
     setReadIds(getReadComicIds());
     setFavorites(getFavorites());
     setRatings(getComicRatings());
+    setSummaries(getComicSummaries());
+    setCustomSagas(getCustomAiSagas());
     setOfflineComics(await listOfflineComics());
   }, []);
 
@@ -1399,16 +1412,65 @@ export function HqLibrary() {
           <SagasView
             sheetId={sagasSheetId}
             apiKey={apiKey || undefined}
+            geminiApiKey={geminiApiKey || undefined}
             ratingsMap={ratingsMap}
-            onRatingUpdated={() => setRatings(getComicRatings())}
+            onRatingUpdated={() => {
+              setRatings(getComicRatings());
+              setCustomSagas(getCustomAiSagas());
+            }}
             onSearchInDrive={handleSearchFromSagas}
             onOpenSagaIssue={handleOpenSagaIssue}
           />
         )}
 
-        {/* ==================== ABA 3: FAVORITOS & OFFLINE ==================== */}
+        {/* ==================== ABA 3: FAVORITOS, DIÁRIO & ESTATÍSTICAS ==================== */}
         {activeTab === "favorites" && (
-          <div className="space-y-8">
+          <div className="space-y-6">
+            {/* Alternador: Estatísticas & Diário IA | Favoritos & Offline */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFavoritesView("stats")}
+                className={`inline-flex items-center gap-1.5 px-3.5 h-9 rounded-full text-xs font-semibold border transition ${
+                  favoritesView === "stats"
+                    ? "bg-red-600 border-red-500 text-white shadow"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Estatísticas & Diário IA</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFavoritesView("favorites")}
+                className={`inline-flex items-center gap-1.5 px-3.5 h-9 rounded-full text-xs font-semibold border transition ${
+                  favoritesView === "favorites"
+                    ? "bg-red-600 border-red-500 text-white shadow"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <Heart className="w-3.5 h-3.5" />
+                <span>Favoritos, Notas & Offline</span>
+              </button>
+            </div>
+
+            {favoritesView === "stats" ? (
+              <ProfileStatsView
+                progressList={progressList}
+                readIds={readIds}
+                favorites={favorites}
+                ratings={ratings}
+                summaries={summaries}
+                customSagas={customSagas}
+                geminiApiKey={geminiApiKey || undefined}
+                onDataChanged={refreshLocalState}
+                onOpenMatchedComic={(matched, displayTitle) =>
+                  handleOpenSagaIssue(matched, displayTitle, null)
+                }
+                onSearchInDrive={handleSearchFromSagas}
+              />
+            ) : (
+              <div className="space-y-8">
             {/* Pastas Favoritas */}
             <section className="space-y-3">
               <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
@@ -1662,6 +1724,8 @@ export function HqLibrary() {
                 </div>
               )}
             </section>
+              </div>
+            )}
           </div>
         )}
 

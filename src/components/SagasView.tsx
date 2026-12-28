@@ -9,12 +9,14 @@ import {
   Clock,
   ExternalLink,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   SkipForward,
   Sparkles,
   Star,
+  Trash2,
 } from "lucide-react";
 import type { SagasResponse, SagaStatus } from "@/app/api/sagas/route";
 import {
@@ -27,9 +29,13 @@ import type { ComicRating, NextComicRef } from "@/lib/drive";
 import {
   clearSagaRatingOverrides,
   clearSagaStatusOverrides,
+  CustomAiSaga,
+  deleteCustomAiSaga,
+  getCustomAiSagas,
   getSagaRatingOverrides,
   getSagaStatusOverrides,
   saveComicRating,
+  saveCustomAiSaga,
   saveSagaRatingOverride,
   saveSagaStatusOverride,
 } from "@/lib/storage";
@@ -37,6 +43,7 @@ import {
 interface SagasViewProps {
   sheetId: string;
   apiKey?: string;
+  geminiApiKey?: string;
   ratingsMap: Map<string, ComicRating>;
   onRatingUpdated: () => void;
   onSearchInDrive: (query: string) => void;
@@ -62,12 +69,19 @@ function extractSearchKeyword(seriesName: string): string {
 export function SagasView({
   sheetId,
   apiKey,
+  geminiApiKey,
   ratingsMap,
   onRatingUpdated,
   onSearchInDrive,
   onOpenSagaIssue,
 }: SagasViewProps) {
   const [data, setData] = useState<SagasResponse | null>(null);
+  const [customSagas, setCustomSagas] = useState<CustomAiSaga[]>([]);
+  const [activeSagaKey, setActiveSagaKey] = useState<string>("sheet");
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [creatorQuery, setCreatorQuery] = useState("");
+  const [creatorLoading, setCreatorLoading] = useState(false);
+  const [creatorError, setCreatorError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<CatalogData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -114,12 +128,88 @@ export function SagasView({
   }, [sheetId, apiKey]);
 
   useEffect(() => {
+    setCustomSagas(getCustomAiSagas());
     loadSagas();
   }, [loadSagas]);
 
+  const storageScopeId = activeSagaKey === "sheet" ? sheetId : activeSagaKey;
+
+  useEffect(() => {
+    setOverrides(getSagaStatusOverrides(storageScopeId));
+    setRatingOverrides(getSagaRatingOverrides(storageScopeId));
+    setSelectedAct("ALL");
+    setStatusFilter("ALL");
+    setShowExtras(false);
+    setEditingRatingKey(null);
+  }, [storageScopeId]);
+
+  const activeData: SagasResponse | null = useMemo(() => {
+    if (activeSagaKey === "sheet") return data;
+    const found = customSagas.find((s) => s.id === activeSagaKey);
+    if (!found) return data;
+    return {
+      fileId: found.id,
+      title: found.title,
+      subtitle: `${found.year ? `${found.year} • ` : ""}${found.description || "Ordem gerada com IA"}`,
+      acts: found.acts,
+      seriesList: Array.from(new Set(found.issues.map((i) => i.series))),
+      issues: found.issues,
+      extras: [],
+    };
+  }, [activeSagaKey, data, customSagas]);
+
+  const handleCreateAiSaga = async (queryText?: string) => {
+    if (creatorLoading) return;
+    const q = (queryText ?? creatorQuery).trim();
+    setCreatorLoading(true);
+    setCreatorError(null);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (geminiApiKey) headers["x-gemini-api-key"] = geminiApiKey;
+
+      const existingTitles = [
+        data?.title || "Guerras Secretas (2015)",
+        ...customSagas.map((s) => s.title),
+      ];
+
+      const res = await fetch("/api/ai/saga", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ query: q, existingTitles }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.saga) {
+        setCreatorError(json.error || "Erro ao gerar saga com IA.");
+        return;
+      }
+
+      const saved = saveCustomAiSaga(json.saga as CustomAiSaga);
+      setCustomSagas(saved);
+      setActiveSagaKey(json.saga.id);
+      setCreatorOpen(false);
+      setCreatorQuery("");
+      onRatingUpdated();
+    } catch {
+      setCreatorError("Falha de conexão ao criar saga com IA.");
+    } finally {
+      setCreatorLoading(false);
+    }
+  };
+
+  const handleDeleteCustomSaga = (sagaId: string) => {
+    const updated = deleteCustomAiSaga(sagaId);
+    setCustomSagas(updated);
+    if (activeSagaKey === sagaId) {
+      setActiveSagaKey("sheet");
+    }
+    onRatingUpdated();
+  };
+
   const effectiveIssues = useMemo(() => {
-    if (!data) return [];
-    return data.issues.map((issue) => {
+    if (!activeData) return [];
+    return activeData.issues.map((issue) => {
       const matched = matchSagaIssueToCatalog(issue.series, issue.issue, catalog);
       const localKey = `main-${issue.order}`;
       const matchedRating = matched ? ratingsMap.get(matched.file.id)?.score : undefined;
@@ -136,11 +226,11 @@ export function SagasView({
         matched,
       };
     });
-  }, [data, overrides, ratingOverrides, catalog, ratingsMap]);
+  }, [activeData, overrides, ratingOverrides, catalog, ratingsMap]);
 
   const effectiveExtras = useMemo(() => {
-    if (!data) return [];
-    return data.extras.map((extra) => {
+    if (!activeData) return [];
+    return activeData.extras.map((extra) => {
       const matched = matchSagaIssueToCatalog(extra.series, extra.issue, catalog);
       const matchedRating = matched ? ratingsMap.get(matched.file.id)?.score : undefined;
       const effectiveRating =
@@ -154,7 +244,7 @@ export function SagasView({
         matched,
       };
     });
-  }, [data, overrides, ratingOverrides, catalog, ratingsMap]);
+  }, [activeData, overrides, ratingOverrides, catalog, ratingsMap]);
 
   const stats = useMemo(() => {
     const mainOnly = effectiveIssues.filter((i) => i.type === "Principal");
@@ -168,7 +258,7 @@ export function SagasView({
       mainOnly.find((i) => i.effectiveStatus === "Não Lido") ||
       null;
 
-    const byAct = (data?.acts || []).map((act) => {
+    const byAct = (activeData?.acts || []).map((act) => {
       const inAct = mainOnly.filter((i) => i.act === act);
       const actRead = inAct.filter((i) => i.effectiveStatus === "Lido").length;
       return {
@@ -180,7 +270,7 @@ export function SagasView({
     });
 
     return { total, readCount, matchedCount, pct, nextUp, byAct };
-  }, [effectiveIssues, data]);
+  }, [effectiveIssues, activeData]);
 
   const filteredIssues = useMemo(() => {
     return effectiveIssues.filter((item) => {
@@ -201,7 +291,7 @@ export function SagasView({
   const cycleStatus = (key: string, current: SagaStatus) => {
     const idx = STATUS_CYCLE.indexOf(current);
     const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
-    const updated = saveSagaStatusOverride(sheetId, key, next);
+    const updated = saveSagaStatusOverride(storageScopeId, key, next);
     setOverrides(updated);
   };
 
@@ -211,7 +301,7 @@ export function SagasView({
     displayTitle: string,
     matched: MatchedCatalogIssue | null
   ) => {
-    const updated = saveSagaRatingOverride(sheetId, key, score);
+    const updated = saveSagaRatingOverride(storageScopeId, key, score);
     setRatingOverrides(updated);
     if (matched) {
       saveComicRating({
@@ -288,7 +378,7 @@ export function SagasView({
     );
   }
 
-  if (error || !data) {
+  if (error || !activeData) {
     return (
       <div className="rounded-2xl bg-zinc-900/90 border border-zinc-800 p-6 max-w-xl mx-auto text-center space-y-3">
         <BookMarked className="w-8 h-8 text-red-500 mx-auto" />
@@ -306,7 +396,126 @@ export function SagasView({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {/* Seletor de Sagas (Planilha + Sagas Criadas com IA) */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        <button
+          type="button"
+          onClick={() => setActiveSagaKey("sheet")}
+          className={`px-3.5 h-9 rounded-full text-xs font-semibold border shrink-0 transition ${
+            activeSagaKey === "sheet"
+              ? "bg-red-600 border-red-500 text-white shadow"
+              : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+          }`}
+        >
+          {data?.title ? data.title.slice(0, 32) : "Guerras Secretas (Planilha)"}
+        </button>
+
+        {customSagas.map((saga) => (
+          <button
+            key={saga.id}
+            type="button"
+            onClick={() => setActiveSagaKey(saga.id)}
+            className={`inline-flex items-center gap-1.5 px-3.5 h-9 rounded-full text-xs font-semibold border shrink-0 transition ${
+              activeSagaKey === saga.id
+                ? "bg-amber-500 border-amber-400 text-zinc-950 shadow"
+                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>{saga.title}</span>
+          </button>
+        ))}
+
+        <button
+          type="button"
+          onClick={() => setCreatorOpen((v) => !v)}
+          className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-full text-xs font-bold bg-zinc-900 hover:bg-zinc-800 border border-dashed border-amber-500/60 text-amber-300 shrink-0 active:scale-95 transition"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Criar Saga com IA</span>
+        </button>
+      </div>
+
+      {/* Criador de Sagas com IA */}
+      {creatorOpen && (
+        <section className="rounded-2xl bg-zinc-900/95 border border-amber-500/35 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-400" />
+                Montar Nova Saga com IA
+              </h3>
+              <p className="text-xs text-zinc-400">
+                A IA cria a ordem cronológica em Atos e vincula automaticamente
+                com as HQs do seu Drive!
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              "Guerra Civil",
+              "Aniquilação",
+              "Dinastia M",
+              "Invasão Secreta",
+              "Planeta Hulk",
+              "Infinito",
+              "Era de Ultron",
+              "Vingadores vs X-Men",
+            ].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                disabled={creatorLoading}
+                onClick={() => handleCreateAiSaga(preset)}
+                className="px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] font-medium text-zinc-200 transition active:scale-95 disabled:opacity-50"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleCreateAiSaga();
+            }}
+            className="flex flex-wrap sm:flex-nowrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={creatorQuery}
+              onChange={(e) => setCreatorQuery(e.target.value)}
+              placeholder="Digite qualquer saga (ex: Desafio Infinito, Reinado Sombrio)..."
+              className="flex-1 min-w-[200px] h-10 px-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={creatorLoading}
+              className="flex items-center gap-1.5 px-4 h-10 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold shrink-0 disabled:opacity-50"
+            >
+              {creatorLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
+              <span>
+                {creatorLoading
+                  ? "Montando saga..."
+                  : creatorQuery.trim()
+                    ? "Gerar Saga"
+                    : "Surpreenda-me"}
+              </span>
+            </button>
+          </form>
+
+          {creatorError && (
+            <p className="text-xs text-red-400">{creatorError}</p>
+          )}
+        </section>
+      )}
+
       {/* Cabeçalho da Saga + Progresso Geral */}
       <section className="rounded-2xl bg-gradient-to-br from-zinc-900 via-zinc-900 to-red-950/35 border border-zinc-800 p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
@@ -314,7 +523,7 @@ export function SagasView({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-red-400">
                 <Sparkles className="w-3.5 h-3.5" />
-                Ordem Cronológica
+                {activeSagaKey === "sheet" ? "Ordem Cronológica" : "Saga Gerada por IA"}
               </span>
               {stats.matchedCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-400">
@@ -323,28 +532,41 @@ export function SagasView({
               )}
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-white leading-tight">
-              {data.title}
+              {activeData.title}
             </h2>
-            <p className="text-xs text-zinc-400">{data.subtitle}</p>
+            <p className="text-xs text-zinc-400">{activeData.subtitle}</p>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <a
-              href={`https://docs.google.com/spreadsheets/d/${sheetId}/edit`}
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-center justify-center w-9 h-9 rounded-lg bg-zinc-800/90 border border-zinc-700 text-zinc-300 hover:text-white transition"
-              title="Abrir planilha original"
-            >
-              <ExternalLink className="w-4 h-4" />
-            </a>
-            <button
-              onClick={loadSagas}
-              className="flex items-center justify-center w-9 h-9 rounded-lg bg-zinc-800/90 border border-zinc-700 text-zinc-300 hover:text-white transition"
-              title="Recarregar planilha"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
+            {activeSagaKey === "sheet" ? (
+              <>
+                <a
+                  href={`https://docs.google.com/spreadsheets/d/${sheetId}/edit`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center justify-center w-9 h-9 rounded-lg bg-zinc-800/90 border border-zinc-700 text-zinc-300 hover:text-white transition"
+                  title="Abrir planilha original"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <button
+                  onClick={loadSagas}
+                  className="flex items-center justify-center w-9 h-9 rounded-lg bg-zinc-800/90 border border-zinc-700 text-zinc-300 hover:text-white transition"
+                  title="Recarregar planilha"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleDeleteCustomSaga(activeSagaKey)}
+                className="flex items-center justify-center w-9 h-9 rounded-lg bg-zinc-800/90 border border-zinc-700 text-zinc-400 hover:text-red-400 transition"
+                title="Excluir esta saga criada com IA"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -431,15 +653,15 @@ export function SagasView({
             Object.keys(ratingOverrides).length > 0) && (
             <button
               onClick={() => {
-                clearSagaStatusOverrides(sheetId);
-                clearSagaRatingOverrides(sheetId);
+                clearSagaStatusOverrides(storageScopeId);
+                clearSagaRatingOverrides(storageScopeId);
                 setOverrides({});
                 setRatingOverrides({});
               }}
               className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white"
             >
               <RotateCcw className="w-3 h-3" />
-              Restaurar da planilha
+              {activeSagaKey === "sheet" ? "Restaurar da planilha" : "Zerar progresso"}
             </button>
           )}
         </div>

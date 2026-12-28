@@ -496,3 +496,198 @@ export function saveCachedAiPage(
     }
   }
 }
+
+/* ==================== SAGAS CRIADAS COM IA (LOCAL) ==================== */
+
+const KEY_CUSTOM_AI_SAGAS = "hqread_custom_ai_sagas_v1";
+
+export interface CustomAiSaga {
+  id: string;
+  title: string;
+  description: string;
+  year: string;
+  acts: string[];
+  issues: {
+    order: number;
+    act: string;
+    series: string;
+    issue: string;
+    arc: string;
+    status: SagaStatus;
+    rating?: number;
+    notes: string;
+    type: "Principal" | "Opcional";
+  }[];
+  createdAt: number;
+}
+
+export function getCustomAiSagas(): CustomAiSaga[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_CUSTOM_AI_SAGAS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as CustomAiSaga[];
+    return Array.isArray(parsed)
+      ? parsed.sort((a, b) => b.createdAt - a.createdAt)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomAiSaga(saga: CustomAiSaga): CustomAiSaga[] {
+  if (!isBrowser()) return [];
+  const current = getCustomAiSagas().filter((s) => s.id !== saga.id);
+  const updated = [saga, ...current];
+  try {
+    window.localStorage.setItem(KEY_CUSTOM_AI_SAGAS, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function deleteCustomAiSaga(sagaId: string): CustomAiSaga[] {
+  if (!isBrowser()) return [];
+  const updated = getCustomAiSagas().filter((s) => s.id !== sagaId);
+  try {
+    window.localStorage.setItem(KEY_CUSTOM_AI_SAGAS, JSON.stringify(updated));
+    clearSagaStatusOverrides(sagaId);
+    clearSagaRatingOverrides(sagaId);
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+/* ==================== DIÁRIO DE LEITURA / RESUMOS IA ==================== */
+
+const KEY_COMIC_SUMMARIES = "hqread_comic_summaries_v1";
+
+export interface SavedComicSummary {
+  id: string;
+  title: string;
+  synopsis: string;
+  highlights: string[];
+  characters: string[];
+  hook: string;
+  recommendations: {
+    series: string;
+    issue: string;
+    reason: string;
+  }[];
+  createdAt: number;
+}
+
+export function getComicSummaries(): SavedComicSummary[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_COMIC_SUMMARIES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SavedComicSummary[];
+    return Array.isArray(parsed)
+      ? parsed.sort((a, b) => b.createdAt - a.createdAt)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getComicSummaryById(id: string): SavedComicSummary | undefined {
+  return getComicSummaries().find((s) => s.id === id);
+}
+
+export function saveComicSummary(
+  entry: SavedComicSummary
+): SavedComicSummary[] {
+  if (!isBrowser()) return [];
+  const current = getComicSummaries().filter((s) => s.id !== entry.id);
+  const updated = [entry, ...current].slice(0, 120);
+  try {
+    window.localStorage.setItem(KEY_COMIC_SUMMARIES, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+export function deleteComicSummary(id: string): SavedComicSummary[] {
+  if (!isBrowser()) return [];
+  const updated = getComicSummaries().filter((s) => s.id !== id);
+  try {
+    window.localStorage.setItem(KEY_COMIC_SUMMARIES, JSON.stringify(updated));
+  } catch {
+    // Ignore
+  }
+  return updated;
+}
+
+/* ==================== BACKUP / RESTAURAÇÃO JSON (SEM BANCO) ==================== */
+
+export function exportAllUserDataJson(): string {
+  if (!isBrowser()) return "{}";
+  const snapshot: Record<string, string | null> = {};
+  for (let i = 0; i < window.localStorage.length; i++) {
+    const k = window.localStorage.key(i);
+    if (!k) continue;
+    // Exportar apenas dados do usuário (sem chaves de API privadas nem cache descartável de páginas)
+    if (
+      k === KEY_PROGRESS ||
+      k === KEY_READ_IDS ||
+      k === KEY_FAVORITES ||
+      k === KEY_RATINGS ||
+      k === KEY_CUSTOM_AI_SAGAS ||
+      k === KEY_COMIC_SUMMARIES ||
+      k.startsWith(`${KEY_SAGA_OVERRIDES}:`) ||
+      k.startsWith(`${KEY_SAGA_RATINGS}:`)
+    ) {
+      snapshot[k] = window.localStorage.getItem(k);
+    }
+  }
+  return JSON.stringify(
+    {
+      app: "HqRead",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      data: snapshot,
+    },
+    null,
+    2
+  );
+}
+
+export function importAllUserDataJson(rawJson: string): {
+  ok: boolean;
+  restoredKeys: number;
+  error?: string;
+} {
+  if (!isBrowser()) return { ok: false, restoredKeys: 0, error: "Ambiente inválido." };
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      app?: string;
+      data?: Record<string, string | null>;
+    };
+    if (!parsed || parsed.app !== "HqRead" || !parsed.data) {
+      return {
+        ok: false,
+        restoredKeys: 0,
+        error: "Arquivo de backup inválido para o HqRead.",
+      };
+    }
+
+    let restored = 0;
+    for (const [k, v] of Object.entries(parsed.data)) {
+      if (typeof v === "string" && k.startsWith("hqread_")) {
+        window.localStorage.setItem(k, v);
+        restored++;
+      }
+    }
+    return { ok: true, restoredKeys: restored };
+  } catch {
+    return {
+      ok: false,
+      restoredKeys: 0,
+      error: "Não foi possível ler o JSON de backup.",
+    };
+  }
+}

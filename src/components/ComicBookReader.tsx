@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Focus,
   GripVertical,
+  HelpCircle,
   Languages,
   LayoutGrid,
   ListOrdered,
@@ -46,11 +47,14 @@ import {
   getCachedAiPage,
   getCachedAiPageNumbers,
   getComicRatingById,
+  getComicSummaryById,
   getSavedReaderMode,
   markComicCompletedAndQueueNext,
   ReaderMode,
   saveCachedAiPage,
   saveComicRating,
+  saveComicSummary,
+  SavedComicSummary,
   saveReaderMode,
   saveReadingProgress,
 } from "@/lib/storage";
@@ -121,6 +125,18 @@ export function ComicBookReader({
   const [userScore, setUserScore] = useState<number | null>(null);
   const [userNote, setUserNote] = useState("");
   const [ratingSavedFeedback, setRatingSavedFeedback] = useState(false);
+
+  // Enciclopédia "Quem é esse?" (sem spoilers) + Resumo IA ao finalizar HQ
+  const [askAiOpen, setAskAiOpen] = useState(false);
+  const [askAiInput, setAskAiInput] = useState("");
+  const [askAiLoading, setAskAiLoading] = useState(false);
+  const [askAiAnswer, setAskAiAnswer] = useState<string | null>(null);
+  const [askAiError, setAskAiError] = useState<string | null>(null);
+  const [comicSummary, setComicSummary] = useState<SavedComicSummary | null>(
+    null
+  );
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
 
   // Estado dos Modos Quadros (Smart Panel) e Balões (Bubble Zoom Pop-Out)
   const [panels, setPanels] = useState<PanelBox[]>([
@@ -1464,6 +1480,128 @@ export function ComicBookReader({
     setPanelTappedBubble(null);
   }, [currentPage, panelIndex, readerMode, bubbleFullPageView]);
 
+  // Carregar resumo salvo da HQ (se já existir no Diário de Leitura)
+  useEffect(() => {
+    setComicSummary(getComicSummaryById(source.id) || null);
+    setSummaryError(null);
+  }, [source.id]);
+
+  // Perguntar à IA sobre a página atual ("Quem é esse?" — sem spoilers!)
+  const handleAskPageAi = useCallback(
+    async (questionText: string) => {
+      const q = questionText.trim();
+      if (!q || askAiLoading) return;
+      setAskAiLoading(true);
+      setAskAiError(null);
+      setAskAiAnswer(null);
+
+      try {
+        const offCanvas = document.createElement("canvas");
+        const rendered = await drawPageToTargetCanvas(
+          currentPage,
+          offCanvas,
+          780
+        );
+        if (!rendered) {
+          setAskAiError("Não foi possível capturar a página atual.");
+          return;
+        }
+        const imageBase64 =
+          offCanvas.toDataURL("image/jpeg", 0.78).split(",")[1] || "";
+
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (geminiApiKey) headers["x-gemini-api-key"] = geminiApiKey;
+
+        const res = await fetch("/api/ai/ask-page", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            imageBase64,
+            mimeType: "image/jpeg",
+            comicTitle: source.title,
+            pageNumber: currentPage,
+            question: q,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAskAiError(data.error || "Erro ao consultar IA.");
+          return;
+        }
+        setAskAiAnswer(data.answer || "Sem resposta.");
+      } catch {
+        setAskAiError("Falha de conexão ao consultar a IA.");
+      } finally {
+        setAskAiLoading(false);
+      }
+    },
+    [askAiLoading, currentPage, drawPageToTargetCanvas, geminiApiKey, source.title]
+  );
+
+  // Gerar e salvar Resumo IA ao finalizar a HQ
+  const handleGenerateComicSummary = useCallback(async () => {
+    if (summaryLoading) return;
+    setSummaryLoading(true);
+    setSummaryError(null);
+    try {
+      // Coletar diálogos já analisados pela IA nas páginas desta HQ (se houver)
+      const excerpts: string[] = [];
+      for (let p = 2; p <= Math.min(numPages, 40); p++) {
+        const cached =
+          getCachedAiPage(source.id, p, translateToPt) ||
+          getCachedAiPage(source.id, p, !translateToPt);
+        if (cached && cached.bubbles.length > 0) {
+          const joined = cached.bubbles
+            .map((b) => b.text)
+            .filter(Boolean)
+            .join(" | ");
+          if (joined) excerpts.push(`Pág ${p}: ${joined}`);
+        }
+      }
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (geminiApiKey) headers["x-gemini-api-key"] = geminiApiKey;
+
+      const res = await fetch("/api/ai/summary", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "comic-summary",
+          comicTitle: source.title,
+          pageExcerpts: excerpts,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSummaryError(data.error || "Erro ao gerar resumo.");
+        return;
+      }
+
+      const saved: SavedComicSummary = {
+        id: source.id,
+        title: source.title,
+        synopsis: data.synopsis || "",
+        highlights: Array.isArray(data.highlights) ? data.highlights : [],
+        characters: Array.isArray(data.characters) ? data.characters : [],
+        hook: data.hook || "",
+        recommendations: Array.isArray(data.recommendations)
+          ? data.recommendations
+          : [],
+        createdAt: Date.now(),
+      };
+      saveComicSummary(saved);
+      setComicSummary(saved);
+    } catch {
+      setSummaryError("Falha de conexão ao gerar resumo.");
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [summaryLoading, numPages, source.id, source.title, translateToPt, geminiApiKey]);
+
   // Modo Balões: resetar deslocamento de arraste ao mudar de balão ou página
   useEffect(() => {
     setPopoutOffset({ x: 0, y: 0 });
@@ -1917,9 +2055,29 @@ export function ComicBookReader({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Botão "Quem é esse?" (Enciclopédia IA sem spoilers sobre a página atual) */}
+          <button
+            onClick={() => {
+              setRatingModalOpen(false);
+              setAskAiOpen((v) => !v);
+            }}
+            className={`flex items-center gap-1 px-2 sm:px-2.5 h-9 rounded-full text-xs font-semibold border transition active:scale-95 ${
+              askAiOpen
+                ? "bg-amber-500 border-amber-400 text-zinc-950"
+                : "bg-zinc-900/90 border-zinc-700/70 text-zinc-200"
+            }`}
+            title="Quem é esse? Pergunte à IA sobre esta página (sem spoilers)"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Quem é?</span>
+          </button>
+
           {/* Botão dar nota (0-10) */}
           <button
-            onClick={() => setRatingModalOpen((v) => !v)}
+            onClick={() => {
+              setAskAiOpen(false);
+              setRatingModalOpen((v) => !v);
+            }}
             className={`flex items-center gap-1 px-2.5 h-9 rounded-full text-xs font-semibold border transition active:scale-95 ${
               userScore !== null
                 ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
@@ -2686,6 +2844,97 @@ export function ComicBookReader({
           </div>
         )}
 
+        {/* Modal "Quem é esse?" — Enciclopédia IA sem spoilers sobre a página atual */}
+        {askAiOpen && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-x-3 top-16 z-40 max-w-md mx-auto"
+          >
+            <div className="rounded-2xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-4 space-y-3 max-h-[75dvh] overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4" />
+                  Quem é esse? • Pág. {currentPage} (sem spoilers)
+                </span>
+                <button
+                  onClick={() => setAskAiOpen(false)}
+                  className="text-zinc-500 hover:text-zinc-200"
+                  aria-label="Fechar enciclopédia IA"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "Quem são os personagens nesta página?",
+                  "Qual o contexto desta cena?",
+                  "Qual referência ou saga aparece aqui?",
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={askAiLoading}
+                    onClick={() => {
+                      setAskAiInput(preset);
+                      handleAskPageAi(preset);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] font-medium text-zinc-200 transition active:scale-95 disabled:opacity-50"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAskPageAi(askAiInput);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={askAiInput}
+                  onChange={(e) => setAskAiInput(e.target.value)}
+                  placeholder="Pergunte sobre algum herói, vilão ou cena..."
+                  className="flex-1 h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="submit"
+                  disabled={askAiLoading || !askAiInput.trim()}
+                  className="px-3 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold shrink-0 disabled:opacity-45"
+                >
+                  {askAiLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    "Perguntar"
+                  )}
+                </button>
+              </form>
+
+              {askAiLoading && (
+                <div className="flex items-center gap-2 text-xs text-amber-300 py-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Analisando a página atual sem spoilers...</span>
+                </div>
+              )}
+
+              {askAiError && (
+                <p className="text-xs text-red-400 bg-red-950/40 border border-red-500/30 rounded-xl p-2.5">
+                  {askAiError}
+                </p>
+              )}
+
+              {askAiAnswer && (
+                <div className="rounded-xl bg-zinc-950/90 border border-zinc-800 p-3 text-xs text-zinc-200 leading-relaxed whitespace-pre-line">
+                  {askAiAnswer}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Modal rápido de avaliação (acionado pelo botão Nota no topo) */}
         {ratingModalOpen && !isFinished && (
           <div className="fixed inset-x-3 top-16 z-40 max-w-md mx-auto">
@@ -2813,6 +3062,65 @@ export function ComicBookReader({
                   placeholder="Observação rápida (opcional)..."
                   className="w-full h-8 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
                 />
+              </div>
+
+              {/* Bloco de Resumo IA da edição (salvo no Diário de Leitura) */}
+              <div className="rounded-xl bg-black/40 border border-zinc-800 p-3 space-y-2">
+                {comicSummary ? (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-amber-400 flex items-center gap-1">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Resumo salvo no Diário
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleGenerateComicSummary}
+                        disabled={summaryLoading}
+                        className="text-[10px] text-zinc-400 hover:text-zinc-200 underline"
+                      >
+                        Regerar
+                      </button>
+                    </div>
+                    <p className="text-xs text-zinc-200 leading-snug">
+                      {comicSummary.synopsis}
+                    </p>
+                    {comicSummary.highlights.length > 0 && (
+                      <ul className="text-[11px] text-zinc-300 list-disc pl-4 space-y-0.5">
+                        {comicSummary.highlights.slice(0, 3).map((h, i) => (
+                          <li key={i}>{h}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {comicSummary.hook && (
+                      <p className="text-[11px] text-emerald-300 italic">
+                        Gancho: {comicSummary.hook}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-300">
+                      Quer salvar um resumo IA desta HQ no seu Diário?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleGenerateComicSummary}
+                      disabled={summaryLoading}
+                      className="flex items-center gap-1.5 px-3 h-8 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold shrink-0 disabled:opacity-50"
+                    >
+                      {summaryLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>{summaryLoading ? "Gerando..." : "Resumo IA"}</span>
+                    </button>
+                  </div>
+                )}
+                {summaryError && (
+                  <p className="text-[11px] text-red-400">{summaryError}</p>
+                )}
               </div>
 
               {nextComic && onOpenNext ? (
