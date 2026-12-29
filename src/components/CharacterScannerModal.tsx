@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   HelpCircle,
@@ -67,11 +67,21 @@ export function CharacterScannerModal({
   const [askAnswer, setAskAnswer] = useState<string | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
 
+  // Manter referência estável do callback para evitar que re-renders do leitor resetem o personagem selecionado
+  const onScanCompleteRef = useRef(onScanComplete);
+  useEffect(() => {
+    onScanCompleteRef.current = onScanComplete;
+  }, [onScanComplete]);
+
   useEffect(() => {
     if (cachedScan) {
       setScanData(cachedScan);
       setScanning(false);
-      if (cachedScan.characters.length > 0) setSelectedIdx(0);
+      if (cachedScan.characters.length > 0) {
+        setSelectedIdx((prev) =>
+          prev !== null && prev < cachedScan.characters.length ? prev : 0
+        );
+      }
       return;
     }
 
@@ -108,8 +118,12 @@ export function CharacterScannerModal({
           characters: Array.isArray(data.characters) ? data.characters : [],
         };
         setScanData(result);
-        onScanComplete(result);
-        if (result.characters.length > 0) setSelectedIdx(0);
+        onScanCompleteRef.current(result);
+        if (result.characters.length > 0) {
+          setSelectedIdx((prev) =>
+            prev !== null && prev < result.characters.length ? prev : 0
+          );
+        }
       } catch {
         if (!cancelled) {
           setScanError("Falha de conexão ao escanear personagens.");
@@ -123,7 +137,7 @@ export function CharacterScannerModal({
     return () => {
       cancelled = true;
     };
-  }, [cachedScan, pageDataUrl, comicTitle, pageNumber, geminiApiKey, onScanComplete]);
+  }, [cachedScan, pageDataUrl, comicTitle, pageNumber, geminiApiKey]);
 
   const handleAskCustom = async (qText: string) => {
     const q = qText.trim();
