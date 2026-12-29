@@ -11,6 +11,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Focus,
+  GripHorizontal,
   GripVertical,
   HelpCircle,
   Languages,
@@ -20,6 +21,8 @@ import {
   Maximize2,
   MessageSquareText,
   Minimize2,
+  RefreshCw,
+  RotateCcw,
   ScrollText,
   Settings,
   Sparkles,
@@ -178,6 +181,19 @@ export function ComicBookReader({
   const [bubbleFullPageView, setBubbleFullPageView] = useState(false);
   const [bubbleListOpen, setBubbleListOpen] = useState(false);
   const [modeSettingsOpen, setModeSettingsOpen] = useState(false);
+  const [settingsPanelOffset, setSettingsPanelOffset] = useState({
+    x: 0,
+    y: 0,
+  });
+  const [orderPanelOffset, setOrderPanelOffset] = useState({ x: 0, y: 0 });
+  const [reanalyzingPage, setReanalyzingPage] = useState(false);
+  const [reanalyzeError, setReanalyzeError] = useState<string | null>(null);
+  const [pendingReanalyzeConfirm, setPendingReanalyzeConfirm] = useState<{
+    pageNumber: number;
+    previous: { bubbles: BubbleBox[]; panels: PanelBox[] };
+    candidate: { bubbles: BubbleBox[]; panels: PanelBox[] };
+    prevFullPageView: boolean;
+  } | null>(null);
   const [dragItemIndex, setDragItemIndex] = useState<number | null>(null);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiPreloadProgress, setAiPreloadProgress] = useState<{
@@ -217,6 +233,20 @@ export function ComicBookReader({
   const bookTappedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const aiRateLimitUntilRef = useRef(0);
   const popoutDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const settingsDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const orderDragRef = useRef<{
     pointerId: number;
     startX: number;
     startY: number;
@@ -2343,6 +2373,279 @@ export function ComicBookReader({
     [readerMode, panels, bubbles, currentPage, translateToPt, source.id]
   );
 
+  // Reanalisar e reordenar automaticamente APENAS a página atual via IA (com preview + confirmação)
+  useEffect(() => {
+    setPendingReanalyzeConfirm((prev) =>
+      prev && prev.pageNumber !== currentPage ? null : prev
+    );
+    setReanalyzeError(null);
+  }, [currentPage]);
+
+  const handleSettingsDragDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    settingsDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: settingsPanelOffset.x,
+      origY: settingsPanelOffset.y,
+    };
+  };
+
+  const handleSettingsDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = settingsDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    setSettingsPanelOffset({
+      x: drag.origX + (e.clientX - drag.startX),
+      y: drag.origY + (e.clientY - drag.startY),
+    });
+  };
+
+  const handleSettingsDragUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = settingsDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    settingsDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleOrderDragDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    orderDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: orderPanelOffset.x,
+      origY: orderPanelOffset.y,
+    };
+  };
+
+  const handleOrderDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = orderDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    setOrderPanelOffset({
+      x: drag.origX + (e.clientX - drag.startX),
+      y: drag.origY + (e.clientY - drag.startY),
+    });
+  };
+
+  const handleOrderDragUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = orderDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    orderDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleReanalyzeCurrentPage = useCallback(async () => {
+    if (reanalyzingPage || currentPage <= 1) return;
+    setReanalyzingPage(true);
+    setReanalyzeError(null);
+
+    const previousSnapshot = pendingReanalyzeConfirm?.previous || {
+      bubbles: [...bubbles],
+      panels: [...panels],
+    };
+    const prevFullPageView =
+      pendingReanalyzeConfirm?.prevFullPageView ?? bubbleFullPageView;
+
+    try {
+      let workCanvas = panelCanvasRef.current;
+      if (!workCanvas || workCanvas.width < 32 || workCanvas.height < 32) {
+        workCanvas = document.createElement("canvas");
+        const rendered = await drawPageToTargetCanvas(
+          currentPage,
+          workCanvas,
+          820
+        );
+        if (!rendered) {
+          setReanalyzeError("Não foi possível capturar a página atual.");
+          return;
+        }
+      }
+
+      const aiScale = Math.min(1, 820 / Math.max(workCanvas.width, 1));
+      const aiCanvas = document.createElement("canvas");
+      aiCanvas.width = Math.max(64, Math.floor(workCanvas.width * aiScale));
+      aiCanvas.height = Math.max(64, Math.floor(workCanvas.height * aiScale));
+      const aiCtx = aiCanvas.getContext("2d");
+      aiCtx?.drawImage(workCanvas, 0, 0, aiCanvas.width, aiCanvas.height);
+
+      const dataUrl = aiCanvas.toDataURL("image/jpeg", 0.8);
+      const imageBase64 = dataUrl.split(",")[1] || "";
+      if (imageBase64.length < 100) {
+        setReanalyzeError("Imagem da página inválida.");
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (geminiApiKey) {
+        headers["x-gemini-api-key"] = geminiApiKey;
+      }
+
+      const res = await fetch("/api/ai/bubbles", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          imageBase64,
+          mimeType: "image/jpeg",
+          translateToPt,
+          comicId: source.id,
+          pageNumber: currentPage,
+          forceRefresh: true,
+          skipCacheSave: true,
+        }),
+      });
+
+      if (!res.ok) {
+        setReanalyzeError(
+          res.status === 429
+            ? "Limite temporário da IA atingido. Tente novamente em alguns segundos."
+            : "Falha ao reanalisar a página com a IA."
+        );
+        return;
+      }
+
+      const json = (await res.json()) as {
+        panels?: { x: number; y: number; w: number; h: number; index: number }[];
+        bubbles?: {
+          x: number;
+          y: number;
+          w: number;
+          h: number;
+          text: string;
+          kind?: "speech" | "thought" | "narration" | "shout";
+          shape?: BubbleShape;
+          bgColor?: string;
+          textColor?: string;
+          borderColor?: string;
+          tailPoint?: { x: number; y: number };
+          index: number;
+        }[];
+      };
+
+      const nextBubbles: BubbleBox[] = Array.isArray(json.bubbles)
+        ? json.bubbles.map((b, idx) => ({
+            ...b,
+            index: idx,
+            panelIndex: 0,
+            source: "ai" as const,
+          }))
+        : [];
+
+      const nextPanels: PanelBox[] =
+        Array.isArray(json.panels) && json.panels.length > 0
+          ? json.panels.map((p, idx) => ({ ...p, index: idx }))
+          : panels;
+
+      // Mostrar preview imediato na página inteira com a numeração nova para o usuário confirmar!
+      setBubbles(nextBubbles);
+      setPanels(nextPanels);
+      setBubbleIndex(0);
+      setPanelIndex(0);
+      setBubbleFullPageView(true);
+      setPendingReanalyzeConfirm({
+        pageNumber: currentPage,
+        previous: previousSnapshot,
+        candidate: { bubbles: nextBubbles, panels: nextPanels },
+        prevFullPageView,
+      });
+    } catch {
+      setReanalyzeError("Erro de conexão ao reanalisar a página.");
+    } finally {
+      setReanalyzingPage(false);
+    }
+  }, [
+    reanalyzingPage,
+    currentPage,
+    pendingReanalyzeConfirm,
+    bubbles,
+    panels,
+    bubbleFullPageView,
+    drawPageToTargetCanvas,
+    geminiApiKey,
+    translateToPt,
+    source.id,
+  ]);
+
+  const handleConfirmReanalyze = useCallback(async () => {
+    if (!pendingReanalyzeConfirm) return;
+    const { pageNumber, candidate, prevFullPageView } = pendingReanalyzeConfirm;
+    const cacheKey = `${pageNumber}:${translateToPt ? "pt" : "orig"}`;
+    const aiKey = `${source.id}:${pageNumber}:${translateToPt ? "pt" : "orig"}`;
+
+    detectionCacheRef.current.set(cacheKey, candidate);
+    aiPageCacheRef.current.set(aiKey, candidate);
+
+    const serializedPayload = {
+      panels: candidate.panels.map((p, i) => ({
+        x: p.x,
+        y: p.y,
+        w: p.w,
+        h: p.h,
+        index: i,
+      })),
+      bubbles: candidate.bubbles.map((b, i) => ({
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
+        text: b.text || "",
+        kind: b.kind,
+        shape: b.shape,
+        bgColor: b.bgColor,
+        textColor: b.textColor,
+        borderColor: b.borderColor,
+        tailPoint: b.tailPoint,
+        index: i,
+      })),
+    };
+
+    saveCachedAiPage(source.id, pageNumber, translateToPt, serializedPayload);
+
+    // Atualizar também o cache compartilhado no Redis
+    fetch("/api/ai/cache", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        comicId: source.id,
+        lang: translateToPt ? "pt" : "orig",
+        pageNumber,
+        data: serializedPayload,
+      }),
+    }).catch(() => {});
+
+    setPendingReanalyzeConfirm(null);
+    setBubbleFullPageView(prevFullPageView);
+  }, [pendingReanalyzeConfirm, translateToPt, source.id]);
+
+  const handleRevertReanalyze = useCallback(() => {
+    if (!pendingReanalyzeConfirm) return;
+    const { previous, prevFullPageView } = pendingReanalyzeConfirm;
+    setBubbles(previous.bubbles);
+    setPanels(previous.panels);
+    setBubbleIndex(0);
+    setPanelIndex(0);
+    setBubbleFullPageView(prevFullPageView);
+    setPendingReanalyzeConfirm(null);
+  }, [pendingReanalyzeConfirm]);
+
   const handlePanelPointerAction = (
     clientX: number,
     clientY: number,
@@ -3113,35 +3416,104 @@ export function ComicBookReader({
               </div>
             )}
 
-            {/* Painel de Lista/Ordem dos Balões ou Quadros (arraste e solte ou use ↑/↓ para reordenar!) */}
+            {/* Painel de Lista/Ordem dos Balões ou Quadros (arrastável para qualquer canto da tela!) */}
             {isGuidedMode &&
               bubbleListOpen &&
               (readerMode === "panel" ? panels.length > 0 : bubbles.length > 0) && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="fixed bottom-32 left-3 right-3 z-40 max-w-md mx-auto rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[52dvh] overflow-y-auto"
+                  style={{
+                    transform: `translate3d(calc(-50% + ${orderPanelOffset.x}px), ${orderPanelOffset.y}px, 0)`,
+                  }}
+                  className="fixed bottom-32 left-1/2 z-40 w-[calc(100vw-24px)] max-w-md rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700 shadow-2xl p-3.5 space-y-2 max-h-[52dvh] flex flex-col"
                 >
-                  <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
-                    <div>
-                      <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
-                        <ListOrdered className="w-4 h-4 text-red-500" />
-                        {readerMode === "panel"
-                          ? `Ordem dos Quadros — Pág. ${currentPage}`
-                          : `Ordem dos Balões — Pág. ${currentPage}`}
-                      </span>
-                      <span className="text-[10px] text-zinc-400">
-                        Arraste ou use ↑/↓ para ajustar a ordem de leitura
-                      </span>
+                  <div
+                    onPointerDown={handleOrderDragDown}
+                    onPointerMove={handleOrderDragMove}
+                    onPointerUp={handleOrderDragUp}
+                    onPointerCancel={handleOrderDragUp}
+                    onDoubleClick={() => setOrderPanelOffset({ x: 0, y: 0 })}
+                    title="Arraste para mover o painel (duplo clique para centralizar)"
+                    className="flex items-center justify-between pb-1.5 border-b border-zinc-800 cursor-grab active:cursor-grabbing touch-none select-none shrink-0"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <GripHorizontal className="w-4 h-4 text-zinc-500 shrink-0" />
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                          <ListOrdered className="w-4 h-4 text-red-500 shrink-0" />
+                          {readerMode === "panel"
+                            ? `Ordem dos Quadros — Pág. ${currentPage}`
+                            : `Ordem dos Balões — Pág. ${currentPage}`}
+                        </span>
+                        <span className="text-[10px] text-zinc-400 block truncate">
+                          Arraste esta barra para mover • use ↑/↓ nos itens
+                        </span>
+                      </div>
                     </div>
                     <button
+                      type="button"
                       onClick={() => setBubbleListOpen(false)}
-                      className="text-zinc-400 hover:text-white"
+                      className="text-zinc-400 hover:text-white p-1"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
 
-                  <div className="space-y-1.5">
+                  {/* Botão de Reordenar Automaticamente (IA) + Confirmação */}
+                  {currentPage > 1 && (
+                    <div className="shrink-0 space-y-1.5">
+                      {pendingReanalyzeConfirm?.pageNumber === currentPage ? (
+                        <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-2.5 space-y-2">
+                          <p className="text-[11px] font-semibold text-amber-200">
+                            Nova ordem gerada pela IA! Confira os números na página — está correta?
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleConfirmReanalyze}
+                              className="flex-1 flex items-center justify-center gap-1 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition active:scale-95"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Sim, confirmar</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRevertReanalyze}
+                              className="flex-1 flex items-center justify-center gap-1 h-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition active:scale-95"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Desfazer</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleReanalyzeCurrentPage}
+                          disabled={reanalyzingPage}
+                          className="w-full flex items-center justify-center gap-1.5 h-8 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-semibold transition active:scale-95 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              reanalyzingPage ? "animate-spin" : ""
+                            }`}
+                          />
+                          <span>
+                            {reanalyzingPage
+                              ? "Reordenando página com IA..."
+                              : "Reordenar página novamente (IA)"}
+                          </span>
+                        </button>
+                      )}
+                      {reanalyzeError && (
+                        <p className="text-[11px] text-red-400">
+                          {reanalyzeError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 overflow-y-auto pr-0.5">
                     {readerMode === "panel"
                       ? panels.map((_, idx) => (
                           <div
@@ -3598,21 +3970,36 @@ export function ComicBookReader({
               : "opacity-0 translate-y-full pointer-events-none"
           }`}
         >
-          {/* Popover de Configurações do Modo (acionado pela engrenagem) */}
+          {/* Popover ARRASTÁVEL de Configurações do Modo (acionado pela engrenagem) */}
           {!zoomMode && modeSettingsOpen && (isGuidedMode || bookTappedBubble) && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="max-w-sm mx-auto mb-2.5 rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700/90 shadow-2xl p-3.5 space-y-3"
+              style={{
+                transform: `translate3d(calc(-50% + ${settingsPanelOffset.x}px), ${settingsPanelOffset.y}px, 0)`,
+              }}
+              className="fixed bottom-32 left-1/2 z-40 w-[calc(100vw-24px)] max-w-sm rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-zinc-700/90 shadow-2xl p-3.5 space-y-3"
             >
-              <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
+              <div
+                onPointerDown={handleSettingsDragDown}
+                onPointerMove={handleSettingsDragMove}
+                onPointerUp={handleSettingsDragUp}
+                onPointerCancel={handleSettingsDragUp}
+                onDoubleClick={() => setSettingsPanelOffset({ x: 0, y: 0 })}
+                title="Arraste para mover para qualquer lado (duplo clique para centralizar)"
+                className="flex items-center justify-between pb-1.5 border-b border-zinc-800 cursor-grab active:cursor-grabbing touch-none select-none"
+              >
                 <span className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+                  <GripHorizontal className="w-4 h-4 text-zinc-500" />
                   <Settings className="w-3.5 h-3.5 text-amber-400" />
                   Configurações do Modo
+                  <span className="text-[10px] font-normal text-zinc-500 ml-0.5">
+                    (arraste)
+                  </span>
                 </span>
                 <button
                   type="button"
                   onClick={() => setModeSettingsOpen(false)}
-                  className="text-zinc-400 hover:text-white"
+                  className="text-zinc-400 hover:text-white p-0.5"
                   aria-label="Fechar configurações do modo"
                 >
                   <X className="w-4 h-4" />
@@ -3743,8 +4130,94 @@ export function ComicBookReader({
                     </span>
                   </button>
                 )}
+
+              {/* Reordenar automaticamente apenas a página atual via IA + confirmação */}
+              {isGuidedMode && currentPage > 1 && (
+                <div className="space-y-1.5 pt-0.5">
+                  {pendingReanalyzeConfirm?.pageNumber === currentPage ? (
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-2.5 space-y-2">
+                      <p className="text-[11px] font-semibold text-amber-200 leading-snug">
+                        Nova ordem gerada pela IA! Confira na página atrás — ficou correta?
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmReanalyze}
+                          className="flex-1 flex items-center justify-center gap-1 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition active:scale-95"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Confirmar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRevertReanalyze}
+                          className="flex-1 flex items-center justify-center gap-1 h-8 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold transition active:scale-95"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Desfazer</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleReanalyzeCurrentPage}
+                      disabled={reanalyzingPage}
+                      className="w-full flex items-center justify-center gap-1.5 h-8 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-semibold transition active:scale-95 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          reanalyzingPage ? "animate-spin" : ""
+                        }`}
+                      />
+                      <span>
+                        {reanalyzingPage
+                          ? "Reordenando página com IA..."
+                          : "Reordenar página novamente (IA)"}
+                      </span>
+                    </button>
+                  )}
+                  {reanalyzeError && (
+                    <p className="text-[11px] text-red-400">{reanalyzeError}</p>
+                  )}
+                </div>
+              )}
             </div>
           )}
+
+          {/* Barra flutuante de confirmação caso o usuário feche as janelas para ver a página inteira */}
+          {!zoomMode &&
+            isGuidedMode &&
+            !modeSettingsOpen &&
+            !bubbleListOpen &&
+            pendingReanalyzeConfirm?.pageNumber === currentPage && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-md mx-auto mb-2.5 rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-amber-500/50 shadow-2xl px-3 py-2 flex items-center justify-between gap-2"
+              >
+                <span className="text-[11px] font-semibold text-amber-200">
+                  Nova ordem da pág. {currentPage} está correta?
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleConfirmReanalyze}
+                    className="flex items-center gap-1 px-2.5 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold active:scale-95"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Sim</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRevertReanalyze}
+                    className="flex items-center gap-1 px-2.5 h-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold active:scale-95"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Desfazer</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
           {/* Barra limpa no rodapé: apenas IA XX/XX • Página inteira • Engrenagem */}
           {!zoomMode && (isGuidedMode || bookTappedBubble) && (

@@ -71,13 +71,17 @@ export async function POST(request: NextRequest) {
       translateToPt?: boolean;
       comicId?: string;
       pageNumber?: number;
+      forceRefresh?: boolean;
+      skipCacheSave?: boolean;
     };
 
     const translateToPt = Boolean(body.translateToPt);
+    const forceRefresh = Boolean(body.forceRefresh);
+    const skipCacheSave = Boolean(body.skipCacheSave);
     const lang = translateToPt ? "pt" : "orig";
 
     // Cache compartilhado na nuvem (Upstash Redis): se esta página já foi analisada em qualquer aparelho, retorna na hora sem gastar Gemini!
-    if (body.comicId && body.pageNumber && body.pageNumber > 1) {
+    if (!forceRefresh && body.comicId && body.pageNumber && body.pageNumber > 1) {
       const cloudHit = await getCachedAiPageFromRedis(
         body.comicId,
         lang,
@@ -440,7 +444,7 @@ export async function POST(request: NextRequest) {
         }
 
         // Salvar permanentemente no cache Upstash Redis para nunca mais precisar analisar esta página de novo!
-        if (body.comicId && body.pageNumber && body.pageNumber > 1) {
+        if (!skipCacheSave && body.comicId && body.pageNumber && body.pageNumber > 1) {
           await saveCachedAiPageToRedis(body.comicId, lang, body.pageNumber, {
             panels,
             bubbles,
