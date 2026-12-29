@@ -1,10 +1,16 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import type { BubbleBox, BubbleShape } from "@/lib/bubbleDetector";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BubbleBox,
+  BubbleShape,
+  sampleBubbleStyleFromCanvas,
+} from "@/lib/bubbleDetector";
 
 interface ComicBubblePopoutProps {
   bubble: BubbleBox;
+  /** Canvas real da página para amostrar cor exata de fundo/texto/borda e formato dos cantos */
+  sourceCanvas?: HTMLCanvasElement | null;
   stageW: number;
   stageH: number;
   pageW: number;
@@ -101,6 +107,7 @@ function buildWavyPath(w: number, h: number): string {
 
 export function ComicBubblePopout({
   bubble,
+  sourceCanvas,
   stageW,
   stageH,
   pageW,
@@ -121,7 +128,13 @@ export function ComicBubblePopout({
     h: 68,
   });
 
-  const shape: BubbleShape =
+  // Amostrar cores e cantos diretamente dos pixels REAIS do quadrinho (elimina alucinação de cor/formato da IA!)
+  const sampled = useMemo(
+    () => sampleBubbleStyleFromCanvas(sourceCanvas, bubble),
+    [sourceCanvas, bubble]
+  );
+
+  let shape: BubbleShape =
     bubble.shape ||
     (bubble.kind === "narration"
       ? "caption"
@@ -131,24 +144,42 @@ export function ComicBubblePopout({
           ? "burst"
           : "oval");
 
+  // Corrigir confusão entre caixa quadrada (caption) e balão oval usando os 4 cantos reais da imagem!
+  if (sampled && shape !== "floating_text") {
+    if (shape === "caption" && !sampled.isRectangularBox) {
+      shape = "oval";
+    } else if (
+      shape === "oval" &&
+      sampled.isRectangularBox &&
+      !bubble.tailPoint
+    ) {
+      shape = "caption";
+    }
+  }
+
   const isFloatingText = shape === "floating_text";
   const isCaption =
-    !isFloatingText && (shape === "caption" || bubble.kind === "narration");
+    !isFloatingText && (shape === "caption" || (bubble.kind === "narration" && sampled?.isRectangularBox !== false));
   const isThought = shape === "cloud" || bubble.kind === "thought";
   const isBurst = shape === "burst" || bubble.kind === "shout";
   const isWavy = shape === "wavy";
 
-  // Cores fiéis ao balão original (com proteção de contraste sem apagar cores legítimas como vermelho no branco!)
-  const bgColor = bubble.bgColor || (isCaption ? "#fef08a" : "#ffffff");
+  // Cores 100% fiéis aos pixels reais da página (fallback para cor da IA se canvas não disponível)
+  const bgColor =
+    sampled?.bgColor || bubble.bgColor || (isCaption ? "#fef08a" : "#ffffff");
   const bgLum = hexLuminance(bgColor);
-  let textColor = bubble.textColor || (bgLum < 0.42 ? "#ffffff" : "#09090b");
+  let textColor =
+    sampled?.textColor ||
+    bubble.textColor ||
+    (bgLum < 0.42 ? "#ffffff" : "#09090b");
   const txtLum = hexLuminance(textColor);
   if (!isFloatingText && Math.abs(bgLum - txtLum) < 0.24) {
     textColor = bgLum < 0.45 ? "#ffffff" : "#09090b";
   }
   const borderColor =
+    sampled?.borderColor ||
     bubble.borderColor ||
-    (isBurst ? "#dc2626" : bgLum < 0.25 ? "#e4e4e7" : "#09090b");
+    (isBurst ? "#dc2626" : bgLum < 0.25 ? "#52525b" : "#09090b");
 
   // Preservar proporção aproximada do balão original sem nunca quebrar palavras no meio!
   const txt = bubble.text || "";

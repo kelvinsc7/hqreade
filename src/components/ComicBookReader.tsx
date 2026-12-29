@@ -2668,6 +2668,11 @@ export function ComicBookReader({
                           <ComicBubblePopout
                             key={`book-ai-${bookTappedBubble.pageNumber}-${bookTappedBubble.bubble.index}-${translateToPt}`}
                             bubble={bookTappedBubble.bubble}
+                            sourceCanvas={
+                              pageCanvasesRef.current.get(
+                                bookTappedBubble.pageNumber
+                              ) || null
+                            }
                             stageW={stageW}
                             stageH={stageH}
                             pageW={pageWidth}
@@ -2852,6 +2857,7 @@ export function ComicBookReader({
                   <ComicBubblePopout
                     key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
                     bubble={activeBubble}
+                    sourceCanvas={panelCanvasRef.current}
                     stageW={panelStageSize.w}
                     stageH={panelStageSize.h}
                     pageW={panelStageSize.w}
