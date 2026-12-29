@@ -184,19 +184,45 @@ export function ComicBubblePopout({
     return () => ro.disconnect();
   }, [boxW, bubble.text, shape, zoomFactor]);
 
-  // Geometria da cauda/ponteiro SVG apontando para quem fala — SEMPRE ATRÁS DO TEXTO (nunca corta letras!)
+  // Geometria da cauda/ponteiro SVG apontando para quem fala — SEMPRE ATRÁS DO TEXTO e sempre visível fora da borda!
   const bubbleCx = finalLeft + measured.w / 2;
   const bubbleCy = finalTop + measured.h / 2;
   const hasRealTail = Boolean(!isCaption && bubble.tailPoint);
-  const tailX = bubble.tailPoint
+  const rawTailX = bubble.tailPoint
     ? pageOffsetX + bubble.tailPoint.x * pageW
     : bubbleCx;
-  const tailY = bubble.tailPoint ? bubble.tailPoint.y * pageH : bubbleCy;
+  const rawTailY = bubble.tailPoint ? bubble.tailPoint.y * pageH : bubbleCy;
+
+  // Direção real do balão original até quem fala (para o caso de o pop-out ampliado cobrir a ponta original)
+  const origDirX = rawTailX - centerX;
+  const origDirY = rawTailY - centerY;
+  const origDirLen = Math.hypot(origDirX, origDirY);
+
+  const rawDx = rawTailX - bubbleCx;
+  const rawDy = rawTailY - bubbleCy;
+  const rawDist = Math.hypot(rawDx, rawDy);
+
+  // Verificar se o balão ampliado acabou cobrindo a ponta original: se sim, projetar a ponta 18px para fora da borda na direção exata de quem fala!
+  const rx = Math.max(20, measured.w / 2);
+  const ry = Math.max(14, measured.h / 2);
+  const normEllipseDist = Math.hypot(rawDx / rx, rawDy / ry);
+
+  let tailX = rawTailX;
+  let tailY = rawTailY;
+  if (hasRealTail && normEllipseDist < 1.28) {
+    const dirX = rawDist > 4 ? rawDx / rawDist : origDirLen > 1 ? origDirX / origDirLen : 0;
+    const dirY = rawDist > 4 ? rawDy / rawDist : origDirLen > 1 ? origDirY / origDirLen : 1;
+    // Raio da elipse nessa direção + 18px para a ponta sempre aparecer apontando para quem fala
+    const edgeRadius = 1 / Math.hypot(dirX / rx, dirY / ry);
+    const minTipDist = edgeRadius + 18;
+    tailX = bubbleCx + dirX * minTipDist;
+    tailY = bubbleCy + dirY * minTipDist;
+  }
 
   const tdx = tailX - bubbleCx;
   const tdy = tailY - bubbleCy;
   const tDist = Math.hypot(tdx, tdy);
-  const showTail = hasRealTail && tDist > 18;
+  const showTail = hasRealTail && tDist > 12;
 
   const ux = tDist > 0 ? tdx / tDist : 0;
   const uy = tDist > 0 ? tdy / tDist : 1;
