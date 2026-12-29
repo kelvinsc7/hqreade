@@ -631,14 +631,16 @@ export function sampleBubbleStyleFromCanvas(
         coloredB += pb;
       }
 
-      // Pixels de tinta das letras (inclui antialiasing de fontes finas/itálicas até lum < 0.74)
-      if (lum < 0.74) {
+      // Pixels de tinta das letras (exclui cinzas claros/papel amarelado: lum < 0.62)
+      if (lum < 0.62) {
         totalInkPixels++;
         const rg = pr - pg;
         const rb = pr - pb;
+        const gbDiff = Math.abs(pg - pb);
         inkRG += rg;
         inkRB += rb;
-        if (rg >= 12 && rb >= 12) {
+        // Vermelho/vinho REAL tem G ≈ B (|G-B| <= 20) — rejeita laranja/marrom/amarelo de cenário e pele!
+        if (rg >= 24 && rb >= 24 && gbDiff <= 20) {
           redTintedInkPixels++;
         }
       }
@@ -674,16 +676,16 @@ export function sampleBubbleStyleFromCanvas(
     bgColor = "#ffffff";
   }
 
-  // 2. Cor do texto: média de (R-G) e (R-B) nos pixels de tinta do miolo!
-  // Em letras pretas normais, avgRG ≈ 0 e avgRB ≈ 0; na fonte vinho/vermelha do Homem de Ferro, avgRG >= 11 e >= 40% das letras têm tom avermelhado!
+  // 2. Cor do texto: só usa vinho/vermelho quando >= 45% das letras são VERMELHO/VINHO REAL (G ≈ B)
+  // Ignora completamente rochas laranjas, pele, dourado e papel quente!
   const avgInkRG = totalInkPixels > 0 ? inkRG / totalInkPixels : 0;
   const avgInkRB = totalInkPixels > 0 ? inkRB / totalInkPixels : 0;
   const isRedLettering =
     !isDarkBg &&
-    totalInkPixels >= 6 &&
-    avgInkRG >= 11 &&
-    avgInkRB >= 11 &&
-    redTintedInkPixels / totalInkPixels >= 0.4;
+    totalInkPixels >= 8 &&
+    avgInkRG >= 18 &&
+    avgInkRB >= 18 &&
+    redTintedInkPixels / totalInkPixels >= 0.45;
 
   const textColor = isDarkBg
     ? "#ffffff"
