@@ -144,16 +144,12 @@ export function ComicBubblePopout({
           ? "burst"
           : "oval");
 
-  // Corrigir confusão entre caixa quadrada (caption) e balão oval usando os 4 cantos reais da imagem!
+  // Corrigir confusão entre caixa quadrada (caption), balão oval e balão ondulado usando os 4 cantos reais da imagem!
   if (sampled && shape !== "floating_text") {
-    if (shape === "caption" && !sampled.isRectangularBox) {
-      shape = "oval";
-    } else if (
-      shape === "oval" &&
-      sampled.isRectangularBox &&
-      !bubble.tailPoint
-    ) {
+    if (sampled.isRectangularBox && (shape === "oval" || shape === "wavy" || shape === "cloud")) {
       shape = "caption";
+    } else if (shape === "caption" && !sampled.isRectangularBox) {
+      shape = "oval";
     }
   }
 

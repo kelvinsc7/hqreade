@@ -557,9 +557,9 @@ function rgbToHex(r: number, g: number, b: number): string {
 }
 
 /**
- * Amostra diretamente os pixels REAIS do canvas da HQ dentro de um balão
- * para obter com 100% de fidelidade a cor de fundo, cor do texto, cor da borda
- * e se os 4 cantos formam uma caixa retangular ou um balão oval/arredondado.
+ * Amostra os pixels REAIS do canvas da HQ dentro de um balão
+ * com classificação robusta (imune a paredes marrons/cinzas ao redor de balões pequenos
+ * e sem texto cinza lavado!).
  */
 export function sampleBubbleStyleFromCanvas(
   canvas: HTMLCanvasElement | null | undefined,
@@ -589,93 +589,87 @@ export function sampleBubbleStyleFromCanvas(
     return [data[idx], data[idx + 1], data[idx + 2]];
   };
 
-  // 1. Amostrar interior (18%..82%) para encontrar a cor dominante de fundo (moda)
-  const buckets = new Map<
-    string,
-    { count: number; sumR: number; sumG: number; sumB: number }
-  >();
+  // 1. Amostrar núcleo interno (24%..76%) para evitar arte de fundo fora do oval
   const samples: [number, number, number][] = [];
+  const cols = 16;
+  const rows = 12;
+  let whiteCount = 0;
+  let blackCount = 0;
+  let coloredLightCount = 0;
+  let coloredR = 0;
+  let coloredG = 0;
+  let coloredB = 0;
+  let redInkCount = 0;
 
-  const cols = 18;
-  const rows = 14;
   for (let r = 0; r < rows; r++) {
-    const ny = 0.18 + (r / (rows - 1)) * 0.64;
+    const ny = 0.24 + (r / (rows - 1)) * 0.52;
     for (let c = 0; c < cols; c++) {
-      const nx = 0.18 + (c / (cols - 1)) * 0.64;
+      const nx = 0.24 + (c / (cols - 1)) * 0.52;
       const [pr, pg, pb] = pixelAt(nx * bw, ny * bh);
       samples.push([pr, pg, pb]);
-      const key = `${pr >> 5}_${pg >> 5}_${pb >> 5}`;
-      const entry = buckets.get(key);
-      if (entry) {
-        entry.count++;
-        entry.sumR += pr;
-        entry.sumG += pg;
-        entry.sumB += pb;
-      } else {
-        buckets.set(key, { count: 1, sumR: pr, sumG: pg, sumB: pb });
+
+      const maxC = Math.max(pr, pg, pb);
+      const minC = Math.min(pr, pg, pb);
+      const sat = maxC - minC;
+      const lum = (0.2126 * pr + 0.7152 * pg + 0.0722 * pb) / 255;
+
+      if (lum > 0.82 && sat < 38) {
+        whiteCount++;
+      } else if (lum < 0.16 && sat < 35) {
+        blackCount++;
+      } else if (lum > 0.62 && sat >= 38) {
+        // Balões/caixas coloridas (amarelo, rosa, azul claro, verde claro)
+        coloredLightCount++;
+        coloredR += pr;
+        coloredG += pg;
+        coloredB += pb;
       }
-    }
-  }
 
-  let bestBucket = { count: 0, sumR: 255, sumG: 255, sumB: 255 };
-  for (const b of buckets.values()) {
-    if (b.count > bestBucket.count) bestBucket = b;
-  }
-
-  const bgR = bestBucket.sumR / Math.max(1, bestBucket.count);
-  const bgG = bestBucket.sumG / Math.max(1, bestBucket.count);
-  const bgB = bestBucket.sumB / Math.max(1, bestBucket.count);
-  const bgLum = (0.2126 * bgR + 0.7152 * bgG + 0.0722 * bgB) / 255;
-
-  let bgColor: string;
-  if (bgLum > 0.88 && Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) < 24) {
-    bgColor = "#ffffff";
-  } else if (bgLum < 0.16 && Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) < 28) {
-    bgColor = "#111111";
-  } else {
-    bgColor = rgbToHex(bgR, bgG, bgB);
-  }
-
-  // 2. Cor do texto: coletar pixels do interior com forte contraste contra o fundo
-  let txtR = 0;
-  let txtG = 0;
-  let txtB = 0;
-  let txtCount = 0;
-  let redInkCount = 0;
-  for (const [pr, pg, pb] of samples) {
-    const dist = Math.hypot(pr - bgR, pg - bgG, pb - bgB);
-    if (dist > 85) {
-      txtR += pr;
-      txtG += pg;
-      txtB += pb;
-      txtCount++;
-      if (pr > 130 && pr - pg > 45 && pr - pb > 45) {
+      if (pr > 125 && pr - pg > 42 && pr - pb > 42) {
         redInkCount++;
       }
     }
   }
 
-  let textColor = bgLum < 0.45 ? "#ffffff" : "#09090b";
-  if (txtCount >= 5) {
-    if (redInkCount >= txtCount * 0.35 && bgLum > 0.5) {
-      textColor = "#b91c1c";
-    } else {
-      const avgR = txtR / txtCount;
-      const avgG = txtG / txtCount;
-      const avgB = txtB / txtCount;
-      const tLum = (0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB) / 255;
-      if (Math.abs(tLum - bgLum) >= 0.32) {
-        textColor =
-          tLum > 0.75
-            ? "#ffffff"
-            : tLum < 0.25
-              ? "#09090b"
-              : rgbToHex(avgR, avgG, avgB);
-      }
-    }
+  const total = samples.length;
+  const whiteRatio = whiteCount / total;
+  const blackRatio = blackCount / total;
+  const coloredRatio = coloredLightCount / total;
+
+  // Decisão limpa de cor de fundo (nunca assume marrom/cinza sujo de parede!)
+  let bgColor = "#ffffff";
+  let bgR = 255;
+  let bgG = 255;
+  let bgB = 255;
+  let isDarkBg = false;
+
+  if (whiteRatio >= 0.28) {
+    // Mesmo em balões pequenos (ex: "AHAM!") onde parte da caixa pega parede atrás,
+    // >= 28% de branco puro no núcleo garante 100% que é um balão BRANCO!
+    bgColor = "#ffffff";
+  } else if (coloredRatio >= 0.38) {
+    bgR = coloredR / coloredLightCount;
+    bgG = coloredG / coloredLightCount;
+    bgB = coloredB / coloredLightCount;
+    bgColor = rgbToHex(bgR, bgG, bgB);
+  } else if (blackRatio >= 0.52 && whiteRatio < 0.22) {
+    bgColor = "#111111";
+    bgR = 17;
+    bgG = 17;
+    bgB = 17;
+    isDarkBg = true;
+  } else {
+    // Ambíguo / canvas ainda carregando -> branco limpo por padrão
+    bgColor = "#ffffff";
   }
 
-  // 3. Cor da borda: verificar se há borda vermelha nas margens do balão
+  // 2. Cor do texto: SEMPRE nítida (preto puro, branco puro ou vermelho vivo — nunca cinza lavado!)
+  let textColor = isDarkBg ? "#ffffff" : "#09090b";
+  if (!isDarkBg && redInkCount >= Math.max(4, total * 0.04)) {
+    textColor = "#b91c1c";
+  }
+
+  // 3. Cor da borda: verificar borda vermelha (ex: Homem de Ferro / caixas vermelhas)
   let redBorderHits = 0;
   let borderSamples = 0;
   for (let i = 0; i < 24; i++) {
@@ -689,34 +683,37 @@ export function sampleBubbleStyleFromCanvas(
     for (const [ex, ey] of edgeCoords) {
       const [er, eg, eb] = pixelAt(ex, ey);
       borderSamples++;
-      if (er > 140 && er - eg > 50 && er - eb > 50) {
+      if (er > 135 && er - eg > 48 && er - eb > 48) {
         redBorderHits++;
       }
     }
   }
 
   const borderColor =
-    redBorderHits >= borderSamples * 0.12
+    redBorderHits >= borderSamples * 0.08 || textColor === "#b91c1c"
       ? "#dc2626"
-      : bgLum < 0.25
+      : isDarkBg
         ? "#52525b"
         : "#09090b";
 
-  // 4. Verificar os 4 cantos extremos: se os 4 cantos têm a mesma cor do fundo, é caixa retangular!
-  const corners: [number, number][] = [
-    [0.05 * bw, 0.05 * bh],
-    [0.95 * bw, 0.05 * bh],
-    [0.05 * bw, 0.95 * bh],
-    [0.95 * bw, 0.95 * bh],
-  ];
-  let cornersMatchingBg = 0;
-  for (const [cx, cy] of corners) {
-    const [cr, cg, cb] = pixelAt(cx, cy);
-    if (Math.hypot(cr - bgR, cg - bgG, cb - bgB) < 42) {
-      cornersMatchingBg++;
+  // 4. Caixa retangular vs. oval: só confia nos 4 cantos em balões CLAROS (evita falso-positivo em balão preto sobre fundo escuro!)
+  let isRectangularBox = false;
+  if (!isDarkBg) {
+    const corners: [number, number][] = [
+      [0.06 * bw, 0.06 * bh],
+      [0.94 * bw, 0.06 * bh],
+      [0.06 * bw, 0.94 * bh],
+      [0.94 * bw, 0.94 * bh],
+    ];
+    let cornersMatchingBg = 0;
+    for (const [cx, cy] of corners) {
+      const [cr, cg, cb] = pixelAt(cx, cy);
+      if (Math.hypot(cr - bgR, cg - bgG, cb - bgB) < 42) {
+        cornersMatchingBg++;
+      }
     }
+    isRectangularBox = cornersMatchingBg >= 3;
   }
-  const isRectangularBox = cornersMatchingBg >= 3;
 
   return {
     bgColor,
