@@ -589,8 +589,8 @@ export function sampleBubbleStyleFromCanvas(
     return [data[idx], data[idx + 1], data[idx + 2]];
   };
 
-  // 1. Amostrar TODOS os pixels (passo denso) no núcleo interno (24%..76%)
-  // para capturar inclusive fontes finas/itálicas (como o vinho/marrom-avermelhado do Homem de Ferro!)
+  // 1. Amostrar ESTRITAMENTE DENTRO DE UMA ELIPSE INSCRITA no centro do balão
+  // ((dx/rx)² + (dy/ry)² <= 1) — garante matematicamente que ZERO pixels fora do balão sejam lidos!
   let total = 0;
   let whiteCount = 0;
   let blackCount = 0;
@@ -603,15 +603,24 @@ export function sampleBubbleStyleFromCanvas(
   let inkRB = 0;
   let redTintedInkPixels = 0;
 
-  const x0 = Math.floor(bw * 0.24);
-  const x1 = Math.max(x0 + 1, Math.ceil(bw * 0.76));
-  const y0 = Math.floor(bh * 0.24);
-  const y1 = Math.max(y0 + 1, Math.ceil(bh * 0.76));
-  const stepX = Math.max(1, Math.floor((x1 - x0) / 48));
-  const stepY = Math.max(1, Math.floor((y1 - y0) / 36));
+  const cx = bw / 2;
+  const cy = bh / 2;
+  const rx = Math.max(3, bw * 0.34);
+  const ry = Math.max(3, bh * 0.34);
+  const x0 = Math.max(0, Math.floor(cx - rx));
+  const x1 = Math.min(bw, Math.ceil(cx + rx));
+  const y0 = Math.max(0, Math.floor(cy - ry));
+  const y1 = Math.min(bh, Math.ceil(cy + ry));
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 40));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 30));
 
   for (let py = y0; py < y1; py += stepY) {
+    const ndy = (py - cy) / ry;
     for (let px = x0; px < x1; px += stepX) {
+      const ndx = (px - cx) / rx;
+      // Pular qualquer ponto fora da elipse interna do balão!
+      if (ndx * ndx + ndy * ndy > 1) continue;
+
       const [pr, pg, pb] = pixelAt(px, py);
       total++;
 
