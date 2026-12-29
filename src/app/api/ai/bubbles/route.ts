@@ -27,6 +27,9 @@ export interface AiBubbleResult {
   text: string;
   kind: AiBubbleKind;
   shape: AiBubbleShape;
+  bgColor?: string;
+  textColor?: string;
+  borderColor?: string;
   tailPoint?: { x: number; y: number };
   index: number;
 }
@@ -110,9 +113,10 @@ export async function POST(request: NextRequest) {
       translateToPt
         ? "4. Transcribe the text inside each bubble and translate it into natural, fluent Brazilian Portuguese (PT-BR). Reconstruct any blurry or low-resolution letters accurately using comic dialogue context."
         : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
-      "5. Classify `kind` as 'speech', 'thought', 'narration', or 'shout', AND `shape` to faithfully match the drawn bubble contour: 'oval' (classic rounded oval speech), 'rounded_rect' (modern rectangular with rounded corners), 'cloud' (fluffy thought bubble), 'burst' (jagged/spiky shout or radio), or 'caption' (rectangular narration box).",
-      "6. For every speech/thought/shout bubble that points to a speaker, return `tail_point` = [y, x] (integers 0-1000) marking the exact tip of the tail / the speaker's mouth or face so the reader can draw a dynamic pointer to who is speaking! For narration/caption boxes without a speaker, return an empty array [].",
-      "7. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
+      "5. Classify `kind` ('speech', 'thought', 'narration', 'shout') AND `shape` to FAITHFULLY match the drawn contour of the original bubble: 'oval' (classic rounded ellipse speech), 'rounded_rect' (rectangular with rounded corners), 'cloud' (fluffy scalloped thought bubble), 'burst' (jagged/spiky shout, explosion, or radio/electronic bubble), or 'caption' (sharp rectangular narration box).",
+      "6. Detect the original bubble colors as hex codes: `bg_color` (fill color of the bubble/caption, e.g. '#ffffff' white, '#fef08a' yellow narration, '#18181b' black caption, '#fbcfe8' pink, '#dbeafe' light blue), `text_color` ('#09090b' dark or '#ffffff' white), and `border_color` (e.g. '#09090b' black or '#dc2626' red).",
+      "7. SPEAKER TAIL DETECTION (CRITICAL): Look closely at the drawn tail/pointer coming out of this bubble. If the bubble points to a character who is speaking/thinking/shouting, set `has_tail: true` and `tail_point: [y, x]` (integers 0-1000, Y FIRST then X) to the EXACT TIP of the drawn tail or the speaking character's mouth/head that the tail aims at. `tail_point` MUST be OUTSIDE `box_2d` (pointing toward the speaker). If it is a narration box (`caption`) or off-panel voice with NO speaker tail, set `has_tail: false` and `tail_point: []`.",
+      "8. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
     ].join("\n");
 
     const requestPayload = JSON.stringify({
@@ -169,14 +173,39 @@ export async function POST(request: NextRequest) {
                     type: "STRING",
                     enum: ["oval", "rounded_rect", "cloud", "burst", "caption"],
                   },
+                  bg_color: {
+                    type: "STRING",
+                    description: "Hex fill color of the original bubble/caption, e.g. #ffffff or #fef08a",
+                  },
+                  text_color: {
+                    type: "STRING",
+                    description: "Hex text color, e.g. #09090b or #ffffff",
+                  },
+                  border_color: {
+                    type: "STRING",
+                    description: "Hex border color, e.g. #09090b",
+                  },
+                  has_tail: {
+                    type: "BOOLEAN",
+                    description: "true ONLY if this bubble has a visible tail/pointer aiming at a speaker",
+                  },
                   tail_point: {
                     type: "ARRAY",
                     items: { type: "INTEGER" },
                     description:
-                      "[y, x] normalized 0-1000 where the bubble tail points (speaker), or [] if caption/narration",
+                      "[y, x] normalized 0-1000 (Y first, X second) at the tip of the tail / speaker's mouth OUTSIDE box_2d, or [] if has_tail is false",
                   },
                 },
-                required: ["box_2d", "text", "kind", "shape"],
+                required: [
+                  "box_2d",
+                  "text",
+                  "kind",
+                  "shape",
+                  "bg_color",
+                  "text_color",
+                  "has_tail",
+                  "tail_point",
+                ],
               },
             },
           },
@@ -247,6 +276,10 @@ export async function POST(request: NextRequest) {
             text?: string;
             kind?: AiBubbleKind;
             shape?: AiBubbleShape;
+            bg_color?: string;
+            text_color?: string;
+            border_color?: string;
+            has_tail?: boolean;
             tail_point?: number[];
           }[];
         };
@@ -290,16 +323,25 @@ export async function POST(request: NextRequest) {
           if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
 
           let tailPoint: { x: number; y: number } | undefined;
+          const isCaption =
+            item.kind === "narration" || item.shape === "caption";
           if (
+            item.has_tail !== false &&
+            !isCaption &&
             Array.isArray(item.tail_point) &&
-            item.tail_point.length === 2 &&
-            item.kind !== "narration" &&
-            item.shape !== "caption"
+            item.tail_point.length === 2
           ) {
-            const ty = Math.max(0, Math.min(1000, Number(item.tail_point[0]))) / 1000;
-            const tx = Math.max(0, Math.min(1000, Number(item.tail_point[1]))) / 1000;
+            const ty =
+              Math.max(0, Math.min(1000, Number(item.tail_point[0]))) / 1000;
+            const tx =
+              Math.max(0, Math.min(1000, Number(item.tail_point[1]))) / 1000;
             if (Number.isFinite(tx) && Number.isFinite(ty)) {
-              tailPoint = { x: tx, y: ty };
+              // Validar que o ponto não é idêntico ao centro do balão (deve apontar para fora/borda em direção a quem fala)
+              const cx = xmin + w / 2;
+              const cy = ymin + h / 2;
+              if (Math.hypot(tx - cx, ty - cy) > 0.02) {
+                tailPoint = { x: tx, y: ty };
+              }
             }
           }
 
@@ -314,6 +356,12 @@ export async function POST(request: NextRequest) {
                   ? "burst"
                   : "oval");
 
+          const validHex = (val?: string): string | undefined => {
+            if (!val) return undefined;
+            const cleaned = val.trim();
+            return /^#[0-9a-fA-F]{3,8}$/.test(cleaned) ? cleaned : undefined;
+          };
+
           bubbles.push({
             x: xmin,
             y: ymin,
@@ -322,6 +370,9 @@ export async function POST(request: NextRequest) {
             text,
             kind,
             shape,
+            bgColor: validHex(item.bg_color),
+            textColor: validHex(item.text_color),
+            borderColor: validHex(item.border_color),
             tailPoint,
             index: bubbles.length,
           });

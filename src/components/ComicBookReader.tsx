@@ -48,6 +48,7 @@ import {
   CharacterScannerModal,
   CharacterScanResult,
 } from "@/components/CharacterScannerModal";
+import { ComicBubblePopout } from "@/components/ComicBubblePopout";
 import { getOfflineComic } from "@/lib/offlineCache";
 import {
   getCachedAiPage,
@@ -942,6 +943,9 @@ export function ComicBookReader({
               text: string;
               kind?: "speech" | "thought" | "narration" | "shout";
               shape?: BubbleShape;
+              bgColor?: string;
+              textColor?: string;
+              borderColor?: string;
               tailPoint?: { x: number; y: number };
               index: number;
             }[];
@@ -1032,6 +1036,9 @@ export function ComicBookReader({
                   text: string;
                   kind?: "speech" | "thought" | "narration" | "shout";
                   shape?: BubbleShape;
+                  bgColor?: string;
+                  textColor?: string;
+                  borderColor?: string;
                   tailPoint?: { x: number; y: number };
                   index: number;
                 }[];
@@ -2655,177 +2662,76 @@ export function ComicBookReader({
                         })
                       )}
 
-                      {/* Pop-Out do balão clicado no Modo Livro (idêntico ao Modo Balões: arrastável, cauda dinâmica, redimensionável!) */}
+                      {/* Pop-Out do balão clicado no Modo Livro (idêntico ao Modo Balões: formato + cor fiel, cauda dinâmica, arrastável!) */}
                       {bookTappedBubble &&
-                        (() => {
-                          const b = bookTappedBubble.bubble;
-                          const offX = bookTappedBubble.offsetX;
-                          const rawW = b.w * pageWidth;
-                          const rawH = b.h * pageHeight;
-                          const maxW = Math.min(stageW * 0.9, pageWidth * 0.94);
-                          const maxH = stageH * 0.52;
-                          const baseScale = Math.max(
-                            1.55,
-                            Math.min(
-                              2.35,
-                              maxW / Math.max(rawW, 20),
-                              maxH / Math.max(rawH, 20)
-                            )
-                          );
-                          const targetScale = Math.max(
-                            0.85,
-                            baseScale * bubbleZoomFactor
-                          );
-                          const imgW = Math.min(
-                            maxW,
-                            Math.round(rawW * targetScale)
-                          );
-                          const imgH = Math.min(
-                            maxH,
-                            Math.round(rawH * targetScale)
-                          );
-
-                          const txtLen = b.text?.length || 0;
-                          const isLong = txtLen > 160;
-                          const isMedium = txtLen > 75 && txtLen <= 160;
-                          const baseBoxW = Math.min(
-                            pageWidth * (isLong ? 0.88 : 0.8),
-                            Math.max(isLong ? 235 : 175, imgW)
-                          );
-                          const boxW = showCrispBookTapped
-                            ? Math.min(
-                                stageW * 0.92,
-                                Math.max(
-                                  120,
-                                  Math.round(baseBoxW * bubbleZoomFactor)
-                                )
+                        (showCrispBookTapped ? (
+                          <ComicBubblePopout
+                            key={`book-ai-${bookTappedBubble.pageNumber}-${bookTappedBubble.bubble.index}-${translateToPt}`}
+                            bubble={bookTappedBubble.bubble}
+                            stageW={stageW}
+                            stageH={stageH}
+                            pageW={pageWidth}
+                            pageH={pageHeight}
+                            pageOffsetX={bookTappedBubble.offsetX}
+                            zoomFactor={bubbleZoomFactor}
+                            dragOffset={popoutOffset}
+                            topSafeMargin={showHud ? 54 : 8}
+                            onPointerDown={handlePopoutPointerDown}
+                            onPointerMove={handlePopoutPointerMove}
+                            onPointerUp={handlePopoutPointerUp}
+                            onResetPosition={() =>
+                              setPopoutOffset({ x: 0, y: 0 })
+                            }
+                            zIndexBase={25}
+                          />
+                        ) : (
+                          (() => {
+                            const b = bookTappedBubble.bubble;
+                            const offX = bookTappedBubble.offsetX;
+                            const rawW = b.w * pageWidth;
+                            const rawH = b.h * pageHeight;
+                            const maxW = Math.min(
+                              stageW * 0.9,
+                              pageWidth * 0.94
+                            );
+                            const maxH = stageH * 0.52;
+                            const baseScale = Math.max(
+                              1.55,
+                              Math.min(
+                                2.35,
+                                maxW / Math.max(rawW, 20),
+                                maxH / Math.max(rawH, 20)
                               )
-                            : imgW;
-                          const estMaxH = Math.round(
-                            stageH * Math.min(0.48, 0.36 * bubbleZoomFactor)
-                          );
-
-                          const centerX = offX + (b.x + b.w / 2) * pageWidth;
-                          const centerY = (b.y + b.h / 2) * pageHeight;
-                          const clampedLeft = Math.max(
-                            8,
-                            Math.min(
-                              stageW - boxW - 8,
-                              Math.round(centerX - boxW / 2)
-                            )
-                          );
-                          const clampedTop = Math.max(
-                            showHud ? 54 : 8,
-                            Math.min(
-                              stageH - Math.min(estMaxH, imgH) - 8,
-                              Math.round(centerY - Math.min(estMaxH, imgH) / 2)
-                            )
-                          );
-
-                          const finalLeft = clampedLeft + popoutOffset.x;
-                          const finalTop = clampedTop + popoutOffset.y;
-                          const estBoxH = Math.min(
-                            estMaxH,
-                            Math.max(46, Math.round(imgH * 0.85))
-                          );
-                          const bubbleCenterX = finalLeft + boxW / 2;
-                          const bubbleCenterY = finalTop + estBoxH / 2;
-
-                          const isNarration =
-                            b.kind === "narration" || b.shape === "caption";
-                          const isThought =
-                            b.kind === "thought" || b.shape === "cloud";
-
-                          const tailAnchorX =
-                            offX +
-                            (b.tailPoint ? b.tailPoint.x : b.x + b.w / 2) *
-                              pageWidth;
-                          const tailAnchorY =
-                            (b.tailPoint ? b.tailPoint.y : b.y + b.h) *
-                            pageHeight;
-
-                          const tdx = tailAnchorX - bubbleCenterX;
-                          const tdy = tailAnchorY - bubbleCenterY;
-                          const tDist = Math.hypot(tdx, tdy);
-                          const showTail =
-                            showCrispBookTapped && !isNarration && tDist > 18;
-                          const ux = tDist > 0 ? tdx / tDist : 0;
-                          const uy = tDist > 0 ? tdy / tDist : 1;
-                          const px = -uy;
-                          const py = ux;
-                          const baseSpread = Math.min(
-                            13,
-                            Math.max(7, boxW * 0.065)
-                          );
-                          const b1x = bubbleCenterX + px * baseSpread;
-                          const b1y = bubbleCenterY + py * baseSpread;
-                          const b2x = bubbleCenterX - px * baseSpread;
-                          const b2y = bubbleCenterY - py * baseSpread;
-
-                          const baseFontPx = isLong
-                            ? 10.5
-                            : isMedium
-                              ? 11.5
-                              : 12.5;
-                          const fontSizePx = Math.max(
-                            8.5,
-                            Math.min(
-                              18,
-                              +(baseFontPx * bubbleZoomFactor).toFixed(1)
-                            )
-                          );
-
-                          return (
-                            <>
-                              {showTail && (
-                                <svg
-                                  width={stageW}
-                                  height={stageH}
-                                  viewBox={`0 0 ${stageW} ${stageH}`}
-                                  className="pointer-events-none absolute inset-0 z-[24] overflow-visible"
-                                >
-                                  {isThought ? (
-                                    [0.42, 0.66, 0.86].map((t, i) => (
-                                      <circle
-                                        key={i}
-                                        cx={bubbleCenterX + tdx * t}
-                                        cy={bubbleCenterY + tdy * t}
-                                        r={7 - i * 2}
-                                        fill="rgba(255,255,255,0.95)"
-                                        stroke="#18181b"
-                                        strokeWidth="2"
-                                      />
-                                    ))
-                                  ) : (
-                                    <>
-                                      <polygon
-                                        points={`${b1x.toFixed(1)},${b1y.toFixed(1)} ${tailAnchorX.toFixed(1)},${tailAnchorY.toFixed(1)} ${b2x.toFixed(1)},${b2y.toFixed(1)}`}
-                                        fill="rgba(255,255,255,0.96)"
-                                        stroke={
-                                          b.kind === "shout" ||
-                                          b.shape === "burst"
-                                            ? "#dc2626"
-                                            : "#09090b"
-                                        }
-                                        strokeWidth="2.2"
-                                        strokeLinejoin="round"
-                                      />
-                                      <circle
-                                        cx={tailAnchorX}
-                                        cy={tailAnchorY}
-                                        r={2.5}
-                                        fill={
-                                          b.kind === "shout" ||
-                                          b.shape === "burst"
-                                            ? "#dc2626"
-                                            : "#09090b"
-                                        }
-                                      />
-                                    </>
-                                  )}
-                                </svg>
-                              )}
-
+                            );
+                            const targetScale = Math.max(
+                              0.85,
+                              baseScale * bubbleZoomFactor
+                            );
+                            const imgW = Math.min(
+                              maxW,
+                              Math.round(rawW * targetScale)
+                            );
+                            const imgH = Math.min(
+                              maxH,
+                              Math.round(rawH * targetScale)
+                            );
+                            const centerX = offX + (b.x + b.w / 2) * pageWidth;
+                            const centerY = (b.y + b.h / 2) * pageHeight;
+                            const clampedLeft = Math.max(
+                              8,
+                              Math.min(
+                                stageW - imgW - 8,
+                                Math.round(centerX - imgW / 2)
+                              )
+                            );
+                            const clampedTop = Math.max(
+                              showHud ? 54 : 8,
+                              Math.min(
+                                stageH - imgH - 8,
+                                Math.round(centerY - imgH / 2)
+                              )
+                            );
+                            return (
                               <div
                                 onPointerDown={handlePopoutPointerDown}
                                 onPointerMove={handlePopoutPointerMove}
@@ -2840,48 +2746,22 @@ export function ComicBookReader({
                                   setPopoutOffset({ x: 0, y: 0 });
                                 }}
                                 style={{
-                                  left: `${finalLeft}px`,
-                                  top: `${finalTop}px`,
-                                  width: `${boxW}px`,
-                                  ...(showCrispBookTapped
-                                    ? { maxHeight: `${estMaxH}px` }
-                                    : { height: `${imgH}px` }),
+                                  left: `${clampedLeft + popoutOffset.x}px`,
+                                  top: `${clampedTop + popoutOffset.y}px`,
+                                  width: `${imgW}px`,
+                                  height: `${imgH}px`,
                                 }}
                                 title="Arraste para mover o balão (duplo toque centraliza, toque fora fecha)"
-                                className={
-                                  showCrispBookTapped
-                                    ? `hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-[25] overflow-y-auto text-center tracking-tight ${
-                                        b.shape === "oval" ||
-                                        (!b.shape && b.kind === "speech")
-                                          ? isLong
-                                            ? "px-4 py-2 leading-tight"
-                                            : "px-5 py-3 leading-snug"
-                                          : isLong
-                                            ? "px-2.5 py-1.5 leading-tight"
-                                            : isMedium
-                                              ? "px-3 py-2 leading-snug"
-                                              : "px-3.5 py-2.5 leading-snug"
-                                      } ${getBubbleShapeClasses(b)}`
-                                    : "hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-[25]"
-                                }
+                                className="hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-[25]"
                               >
-                                {showCrispBookTapped ? (
-                                  <span
-                                    style={{ fontSize: `${fontSizePx}px` }}
-                                    className="block break-words"
-                                  >
-                                    {b.text}
-                                  </span>
-                                ) : (
-                                  <canvas
-                                    ref={bookTappedCanvasRef}
-                                    className="w-full h-full block object-contain rounded-xl pointer-events-none"
-                                  />
-                                )}
+                                <canvas
+                                  ref={bookTappedCanvasRef}
+                                  className="w-full h-full block object-contain rounded-xl pointer-events-none"
+                                />
                               </div>
-                            </>
-                          );
-                        })()}
+                            );
+                          })()
+                        ))}
                     </div>
                   );
                 })()
@@ -2969,180 +2849,22 @@ export function ComicBookReader({
                 activeBubble &&
                 popoutGeometry &&
                 (showCrispAiBubble ? (
-                  (() => {
-                    const txtLen = activeBubble.text?.length || 0;
-                    const isLong = txtLen > 160;
-                    const isMedium = txtLen > 75 && txtLen <= 160;
-                    const baseBoxW = Math.min(
-                      panelStageSize.w * (isLong ? 0.86 : 0.78),
-                      Math.max(isLong ? 240 : 175, popoutGeometry.width)
-                    );
-                    const boxW = Math.min(
-                      panelStageSize.w * 0.92,
-                      Math.max(120, Math.round(baseBoxW * bubbleZoomFactor))
-                    );
-                    const clampedLeft = Math.max(
-                      8,
-                      Math.min(
-                        panelStageSize.w - boxW - 8,
-                        Math.round(
-                          (activeBubble.x + activeBubble.w / 2) *
-                            panelStageSize.w -
-                            boxW / 2
-                        )
-                      )
-                    );
-                    const estMaxH = Math.round(
-                      panelStageSize.h * Math.min(0.48, 0.34 * bubbleZoomFactor)
-                    );
-                    const clampedTop = Math.max(
-                      showHud ? 58 : 8,
-                      Math.min(
-                        panelStageSize.h - Math.min(estMaxH, 160) - 8,
-                        popoutGeometry.top
-                      )
-                    );
-                    const baseFontPx = isLong ? 10.5 : isMedium ? 11.5 : 12.5;
-                    const fontSizePx = Math.max(
-                      8.5,
-                      Math.min(18, +(baseFontPx * bubbleZoomFactor).toFixed(1))
-                    );
-                    const finalLeft = clampedLeft + popoutOffset.x;
-                    const finalTop = clampedTop + popoutOffset.y;
-                    const estBoxH = Math.min(
-                      estMaxH,
-                      Math.max(46, Math.round(popoutGeometry.height * 0.85))
-                    );
-                    const bubbleCenterX = finalLeft + boxW / 2;
-                    const bubbleCenterY = finalTop + estBoxH / 2;
-
-                    const isNarration =
-                      activeBubble.kind === "narration" ||
-                      activeBubble.shape === "caption";
-                    const isThought =
-                      activeBubble.kind === "thought" ||
-                      activeBubble.shape === "cloud";
-
-                    const tailAnchorX = activeBubble.tailPoint
-                      ? activeBubble.tailPoint.x * panelStageSize.w
-                      : (activeBubble.x + activeBubble.w / 2) * panelStageSize.w;
-                    const tailAnchorY = activeBubble.tailPoint
-                      ? activeBubble.tailPoint.y * panelStageSize.h
-                      : (activeBubble.y + activeBubble.h) * panelStageSize.h;
-
-                    const tdx = tailAnchorX - bubbleCenterX;
-                    const tdy = tailAnchorY - bubbleCenterY;
-                    const tDist = Math.hypot(tdx, tdy);
-                    const showTail = !isNarration && tDist > 18;
-                    const ux = tDist > 0 ? tdx / tDist : 0;
-                    const uy = tDist > 0 ? tdy / tDist : 1;
-                    const px = -uy;
-                    const py = ux;
-                    const baseSpread = Math.min(13, Math.max(7, boxW * 0.065));
-                    const b1x = bubbleCenterX + px * baseSpread;
-                    const b1y = bubbleCenterY + py * baseSpread;
-                    const b2x = bubbleCenterX - px * baseSpread;
-                    const b2y = bubbleCenterY - py * baseSpread;
-
-                    return (
-                      <React.Fragment
-                        key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
-                      >
-                        {/* Rabo / Cauda dinâmica SVG apontando para quem fala — acompanha o arraste em tempo real! */}
-                        {showTail && (
-                          <svg
-                            width={panelStageSize.w}
-                            height={panelStageSize.h}
-                            viewBox={`0 0 ${panelStageSize.w} ${panelStageSize.h}`}
-                            className="pointer-events-none absolute inset-0 z-[19] overflow-visible"
-                          >
-                            {isThought ? (
-                              <>
-                                {[0.42, 0.66, 0.86].map((t, i) => (
-                                  <circle
-                                    key={i}
-                                    cx={bubbleCenterX + tdx * t}
-                                    cy={bubbleCenterY + tdy * t}
-                                    r={7 - i * 2}
-                                    fill="rgba(255,255,255,0.95)"
-                                    stroke="#18181b"
-                                    strokeWidth="2"
-                                  />
-                                ))}
-                              </>
-                            ) : (
-                              <>
-                                <polygon
-                                  points={`${b1x.toFixed(1)},${b1y.toFixed(1)} ${tailAnchorX.toFixed(1)},${tailAnchorY.toFixed(1)} ${b2x.toFixed(1)},${b2y.toFixed(1)}`}
-                                  fill="rgba(255,255,255,0.96)"
-                                  stroke={
-                                    activeBubble.kind === "shout" ||
-                                    activeBubble.shape === "burst"
-                                      ? "#dc2626"
-                                      : "#09090b"
-                                  }
-                                  strokeWidth="2.2"
-                                  strokeLinejoin="round"
-                                />
-                                <circle
-                                  cx={tailAnchorX}
-                                  cy={tailAnchorY}
-                                  r={2.5}
-                                  fill={
-                                    activeBubble.kind === "shout" ||
-                                    activeBubble.shape === "burst"
-                                      ? "#dc2626"
-                                      : "#09090b"
-                                  }
-                                />
-                              </>
-                            )}
-                          </svg>
-                        )}
-
-                        <div
-                          onPointerDown={handlePopoutPointerDown}
-                          onPointerMove={handlePopoutPointerMove}
-                          onPointerUp={handlePopoutPointerUp}
-                          onPointerCancel={handlePopoutPointerUp}
-                          onTouchStart={(e) => e.stopPropagation()}
-                          onTouchEnd={(e) => e.stopPropagation()}
-                          onClick={(e) => e.stopPropagation()}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            setPopoutOffset({ x: 0, y: 0 });
-                          }}
-                          style={{
-                            left: `${finalLeft}px`,
-                            top: `${finalTop}px`,
-                            width: `${boxW}px`,
-                            maxHeight: `${estMaxH}px`,
-                          }}
-                          title="Arraste para mover o balão e ver o quadro atrás (duplo toque centraliza)"
-                          className={`hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute z-20 overflow-y-auto text-center tracking-tight ${
-                            activeBubble.shape === "oval" ||
-                            (!activeBubble.shape &&
-                              activeBubble.kind === "speech")
-                              ? isLong
-                                ? "px-4 py-2 leading-tight"
-                                : "px-5 py-3 leading-snug"
-                              : isLong
-                                ? "px-2.5 py-1.5 leading-tight"
-                                : isMedium
-                                  ? "px-3 py-2 leading-snug"
-                                  : "px-3.5 py-2.5 leading-snug"
-                          } ${getBubbleShapeClasses(activeBubble)}`}
-                        >
-                          <span
-                            style={{ fontSize: `${fontSizePx}px` }}
-                            className="block break-words"
-                          >
-                            {activeBubble.text}
-                          </span>
-                        </div>
-                      </React.Fragment>
-                    );
-                  })()
+                  <ComicBubblePopout
+                    key={`ai-${currentPage}-${bubbleIndex}-${translateToPt}`}
+                    bubble={activeBubble}
+                    stageW={panelStageSize.w}
+                    stageH={panelStageSize.h}
+                    pageW={panelStageSize.w}
+                    pageH={panelStageSize.h}
+                    zoomFactor={bubbleZoomFactor}
+                    dragOffset={popoutOffset}
+                    topSafeMargin={showHud ? 58 : 8}
+                    onPointerDown={handlePopoutPointerDown}
+                    onPointerMove={handlePopoutPointerMove}
+                    onPointerUp={handlePopoutPointerUp}
+                    onResetPosition={() => setPopoutOffset({ x: 0, y: 0 })}
+                    zIndexBase={20}
+                  />
                 ) : (
                   <div
                     key={`img-${currentPage}-${bubbleIndex}`}

@@ -27,6 +27,10 @@ export interface BubbleBox {
   text?: string;
   kind?: BubbleKind;
   shape?: BubbleShape;
+  /** Cores originais do balão/caixa de narração (ex: amarelo, preto, branco, rosa) */
+  bgColor?: string;
+  textColor?: string;
+  borderColor?: string;
   /** Ponto normalizado (0..1) para onde a ponta/rabo do balão aponta (quem está falando!) */
   tailPoint?: { x: number; y: number };
   source?: "ai" | "local";
