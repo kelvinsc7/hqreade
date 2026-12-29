@@ -82,6 +82,23 @@ function buildCloudPath(w: number, h: number): string {
   return `${d} Z`;
 }
 
+function buildWavyPath(w: number, h: number): string {
+  const cx = w / 2;
+  const cy = h / 2;
+  const rxBase = w / 2 + 4;
+  const ryBase = h / 2 + 4;
+  const steps = 48;
+  const pts: string[] = [];
+  for (let i = 0; i < steps; i++) {
+    const a = (Math.PI * 2 * i) / steps;
+    const wave = 1 + 0.045 * Math.sin(a * 12) + 0.025 * Math.cos(a * 19);
+    const x = cx + Math.cos(a) * rxBase * wave;
+    const y = cy + Math.sin(a) * ryBase * wave;
+    pts.push(`${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`);
+  }
+  return `${pts.join(" ")} Z`;
+}
+
 export function ComicBubblePopout({
   bubble,
   stageW,
@@ -114,42 +131,74 @@ export function ComicBubblePopout({
           ? "burst"
           : "oval");
 
-  const isCaption = shape === "caption" || bubble.kind === "narration";
+  const isFloatingText = shape === "floating_text";
+  const isCaption =
+    !isFloatingText && (shape === "caption" || bubble.kind === "narration");
   const isThought = shape === "cloud" || bubble.kind === "thought";
   const isBurst = shape === "burst" || bubble.kind === "shout";
+  const isWavy = shape === "wavy";
 
-  // Cores fiéis ao balão original (com proteção de contraste)
+  // Cores fiéis ao balão original (com proteção de contraste sem apagar cores legítimas como vermelho no branco!)
   const bgColor = bubble.bgColor || (isCaption ? "#fef08a" : "#ffffff");
   const bgLum = hexLuminance(bgColor);
   let textColor = bubble.textColor || (bgLum < 0.42 ? "#ffffff" : "#09090b");
   const txtLum = hexLuminance(textColor);
-  if (Math.abs(bgLum - txtLum) < 0.32) {
+  if (!isFloatingText && Math.abs(bgLum - txtLum) < 0.24) {
     textColor = bgLum < 0.45 ? "#ffffff" : "#09090b";
   }
   const borderColor =
     bubble.borderColor ||
     (isBurst ? "#dc2626" : bgLum < 0.25 ? "#e4e4e7" : "#09090b");
 
-  // Preservar proporção aproximada do balão original sem estourar as bordas
-  const txtLen = bubble.text?.length || 0;
+  // Preservar proporção aproximada do balão original sem nunca quebrar palavras no meio!
+  const txt = bubble.text || "";
+  const txtLen = txt.length;
   const isLong = txtLen > 160;
   const isMedium = txtLen > 75 && txtLen <= 160;
+  const baseFontPx = isFloatingText
+    ? 13
+    : isLong
+      ? 10
+      : isMedium
+        ? 11
+        : 12;
+  const fontSizePx = Math.max(
+    8.5,
+    Math.min(18, +(baseFontPx * zoomFactor).toFixed(1))
+  );
+
+  // Garantir largura mínima suficiente para a maior palavra inteira caber sem cortar (ex: "CONSEGUIMOS!")
+  const longestWordLen = txt
+    .split(/\s+/)
+    .reduce((max, w) => Math.max(max, w.length), 0);
+  const padHorizontalPx = isFloatingText
+    ? 16
+    : shape === "oval" || isBurst || isThought
+      ? 52
+      : 30;
+  const minWidthForWord = Math.ceil(
+    longestWordLen * fontSizePx * 0.72 + padHorizontalPx
+  );
+
   const origW = bubble.w * pageW;
   const origH = bubble.h * pageH;
   const origRatio = origW / Math.max(origH, 12);
 
-  const ratioBoost = origRatio > 1.8 ? 1.15 : origRatio < 0.85 ? 0.9 : 1;
+  const ratioBoost = origRatio > 1.8 ? 1.15 : origRatio < 0.85 ? 0.92 : 1;
   const rawScaledW = Math.round(origW * 1.7 * ratioBoost);
-  const minW = isLong ? 220 : isMedium ? 175 : 135;
-  const maxW = Math.min(stageW - 24, pageW * (isLong ? 0.88 : 0.8));
+  const minW = Math.max(
+    minWidthForWord,
+    isLong ? 220 : isMedium ? 175 : 135
+  );
+  const maxW = Math.min(stageW - 20, pageW * (isLong ? 0.9 : 0.84));
   const boxW = Math.min(
-    stageW - 20,
+    stageW - 16,
     Math.max(
-      115,
+      minWidthForWord,
       Math.round(Math.min(maxW, Math.max(minW, rawScaledW)) * zoomFactor)
     )
   );
-  const maxH = Math.round(stageH * Math.min(0.46, 0.36 * zoomFactor));
+  const maxH = Math.round(stageH * Math.min(0.48, 0.38 * zoomFactor));
 
   const centerX = pageOffsetX + (bubble.x + bubble.w / 2) * pageW;
   const centerY = (bubble.y + bubble.h / 2) * pageH;
@@ -187,7 +236,7 @@ export function ComicBubblePopout({
   // Geometria da cauda/ponteiro SVG apontando para quem fala — SEMPRE ATRÁS DO TEXTO e sempre visível fora da borda!
   const bubbleCx = finalLeft + measured.w / 2;
   const bubbleCy = finalTop + measured.h / 2;
-  const hasRealTail = Boolean(!isCaption && bubble.tailPoint);
+  const hasRealTail = Boolean(!isCaption && !isFloatingText && bubble.tailPoint);
   const rawTailX = bubble.tailPoint
     ? pageOffsetX + bubble.tailPoint.x * pageW
     : bubbleCx;
@@ -235,25 +284,62 @@ export function ComicBubblePopout({
   const o2x = bubbleCx - px * outerSpread;
   const o2y = bubbleCy - py * outerSpread;
 
-  const baseFontPx = isLong ? 10 : isMedium ? 11 : 12;
-  const fontSizePx = Math.max(
-    8.5,
-    Math.min(17, +(baseFontPx * zoomFactor).toFixed(1))
-  );
+  const padClass = isFloatingText
+    ? "px-2 py-1 leading-tight"
+    : isBurst
+      ? "px-5 py-3.5 leading-tight"
+      : isThought
+        ? "px-5 py-3.5 leading-snug"
+        : shape === "oval"
+          ? isLong
+            ? "px-5 py-3 leading-tight"
+            : "px-6 py-3.5 leading-snug"
+          : isLong
+            ? "px-3 py-2 leading-tight"
+            : "px-3.5 py-2.5 leading-snug";
 
-  const padClass = isBurst
-    ? "px-5 py-3.5 leading-tight"
-    : isThought
-      ? "px-5 py-3.5 leading-snug"
-      : shape === "oval"
-        ? isLong
-          ? "px-5 py-3 leading-tight"
-          : "px-6 py-3.5 leading-snug"
-        : isLong
-          ? "px-3 py-2 leading-tight"
-          : "px-3.5 py-2.5 leading-snug";
+  const useSvgBody = isBurst || isThought || isWavy;
 
-  const useSvgBody = isBurst || isThought;
+  // Texto de localização / letreiro sem balão (ex: "WAKANDA. NECRÓPOLE...") — zoom direto no texto com contorno preto!
+  if (isFloatingText) {
+    return (
+      <div
+        ref={boxRef}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        onMouseDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onTouchEnd={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onResetPosition();
+        }}
+        style={{
+          left: `${finalLeft}px`,
+          top: `${finalTop}px`,
+          width: `${boxW}px`,
+          zIndex: zIndexBase,
+        }}
+        title="Arraste para mover o texto (duplo toque centraliza)"
+        className="hq-bubble-popout pointer-events-auto cursor-grab active:cursor-grabbing touch-none absolute text-left px-2 py-1"
+      >
+        <span
+          style={{
+            fontSize: `${fontSizePx}px`,
+            color: "#ffffff",
+            textShadow:
+              "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000, 0 2px 6px rgba(0,0,0,0.95)",
+          }}
+          className="block font-black uppercase tracking-wide leading-tight"
+        >
+          {bubble.text}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -346,6 +432,14 @@ export function ComicBubblePopout({
                 strokeWidth="2.6"
                 strokeLinejoin="miter"
               />
+            ) : isWavy ? (
+              <path
+                d={buildWavyPath(measured.w, measured.h)}
+                fill={bgColor}
+                stroke={borderColor}
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+              />
             ) : (
               <path
                 d={buildCloudPath(measured.w, measured.h)}
@@ -359,8 +453,12 @@ export function ComicBubblePopout({
         )}
 
         <span
-          style={{ fontSize: `${fontSizePx}px` }}
-          className="relative z-10 block break-words"
+          style={{
+            fontSize: `${fontSizePx}px`,
+            overflowWrap: "normal",
+            wordBreak: "normal",
+          }}
+          className="relative z-10 block"
         >
           {bubble.text}
         </span>

@@ -17,7 +17,9 @@ export type AiBubbleShape =
   | "rounded_rect"
   | "cloud"
   | "burst"
-  | "caption";
+  | "wavy"
+  | "caption"
+  | "floating_text";
 
 export interface AiBubbleResult {
   x: number;
@@ -111,11 +113,11 @@ export async function POST(request: NextRequest) {
       "2. Order `bubbles` STRICTLY in Western comic reading order: panel by panel (matching the order of `panels`), and within each panel top-to-bottom, left-to-right.",
       "3. For each bubble, return its tight bounding box as box_2d = [ymin, xmin, ymax, xmax] with integers from 0 to 1000.",
       translateToPt
-        ? "4. OBRIGATÓRIO: Retorne TODO o campo `text` ESTRITAMENTE em Português do Brasil (PT-BR). Se o balão original JÁ estiver em português, mantenha exatamente em português — NUNCA traduza para inglês! Se estiver em inglês ou outro idioma, traduza para português do Brasil natural e fluente. Reconstrua letras borradas pelo contexto."
-        : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). NEVER translate to another language. When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
-      "5. Classify `kind` ('speech', 'thought', 'narration', 'shout') AND `shape` to FAITHFULLY match the drawn contour of the original bubble: 'oval' (classic smooth speech balloon — use 'oval' for normal speech!), 'rounded_rect' (rectangular with rounded corners), 'cloud' (ONLY if it literally has puffy scalloped cloud edges AND round thought dots ○ ○ •), 'burst' (jagged/spiky shout or explosion), or 'caption' (sharp rectangular narration box).",
-      "6. Detect the original bubble colors as hex codes: `bg_color` (fill color, e.g. '#ffffff' white, '#fef08a' yellow narration, '#18181b' black caption, '#fbcfe8' pink, '#dbeafe' light blue), `text_color` ('#09090b' dark or '#ffffff' white), and `border_color` (e.g. '#09090b' black or '#dc2626' red).",
-      "7. SPEAKER TAIL DETECTION (CRITICAL): Look closely at the drawn tail/pointer coming out of this bubble. A tail ALWAYS points to a character INSIDE THE SAME PANEL (never across a panel border into another panel!). If there is a visible tail pointing to a speaker in the same panel, set `has_tail: true` and `tail_point: [y, x]` (integers 0-1000, Y FIRST then X) to the EXACT TIP of the drawn tail right next to the speaker's mouth/head (OUTSIDE `box_2d`, within the same panel). If it is a narration box (`caption`) or off-panel voice with NO visible tail, set `has_tail: false` and `tail_point: []`.",
+        ? "4. OBRIGATÓRIO: Retorne TODO o campo `text` ESTRITAMENTE em Português do Brasil (PT-BR). Se o balão original JÁ estiver em português, mantenha exatamente em português — NUNCA traduza para inglês! Se estiver em inglês ou outro idioma, traduza para português do Brasil natural e fluente. Regras de revisão obrigatórias: (a) Na fonte de HQs em português, o ponto de interrogação `?` frequentemente parece a letra `P` colada no final da palavra (ex: `SALAP` = `SALA?`, `ÉP` = `É?`, `MUNDOP` = `MUNDO?`, `ANTHONYP` = `ANTHONY?`, `SAMP` = `SAM?`) — SEMPRE corrija esse erro visual para `?` e NUNCA omita o `?` em perguntas como `AH, É?`; (b) NUNCA copie hifens de quebra de linha do balão original — junte palavras quebradas em duas linhas em uma palavra inteira (ex: `CONSE- GUIMOS!` -> `CONSEGUIMOS!`, `REVE- RENCIAVA` -> `REVERENCIAVA`), mantendo apenas hifens gramaticais reais do português (ex: `PREPAREM-SE`, `QUARTEL-GENERAL`)."
+        : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). NEVER translate to another language. Fix comic-font `?` misread as `P` (e.g. `SALAP` -> `SALA?`, `ÉP` -> `É?`), keep all real `?` question marks, and ALWAYS join line-break hyphens (e.g. `CONSE- GUIMOS!` -> `CONSEGUIMOS!`).",
+      "5. Classify `kind` ('speech', 'thought', 'narration', 'shout') AND `shape` to FAITHFULLY match the drawn contour of the original bubble: 'oval' (classic smooth speech balloon), 'rounded_rect' (rectangular with rounded corners — e.g. Iron Man's armor/radio speech!), 'wavy' (rough, trembling, wavy or organic-edged speech balloon used by Thanos, monsters, aliens, demons, or eerie voices!), 'cloud' (ONLY if it literally has puffy scalloped cloud edges AND round thought dots ○ ○ •), 'burst' (sharp spiky shout or explosion), 'caption' (narration text inside a solid drawn rectangular box), or 'floating_text' (location/time/narration lettering written directly over the artwork WITHOUT any box or bubble around it, e.g. bold white outlined letters like 'WAKANDA. NECRÓPOLE...' or 'OROLLAN, A CIDADE OCULTA...').",
+      "6. COLORS (CRITICAL — INSPECT THE ACTUAL PIXELS!): Detect the EXACT colors of each bubble as hex codes: `bg_color`, `text_color`, and `border_color`. Pay special attention to: (a) BLACK/DARK speech bubbles (e.g. Supergiant, Black Bolt, Venom, symbiotes, cosmic villains): MUST return `bg_color: '#111111'`, `text_color: '#ffffff'`, `border_color: '#52525b'` — NEVER default black bubbles to white!; (b) COLORED/SPECIAL speech bubbles (e.g. Iron Man's red-bordered/red-text electronic speech): MUST return the actual red/colored `border_color` (e.g. '#dc2626') and `text_color` (e.g. '#b91c1c' or '#dc2626') and `shape: 'rounded_rect'`; (c) Colored caption boxes (yellow '#fef08a', black '#111111', pink '#fbcfe8', blue '#dbeafe'); (d) For `floating_text`, use `bg_color: '#000000'`, `text_color: '#ffffff'`, `border_color: '#000000'`.",
+      "7. SPEAKER TAIL DETECTION (CRITICAL): Look closely at the drawn tail/pointer coming out of this bubble. A tail ALWAYS points to a character INSIDE THE SAME PANEL (never across a panel border into another panel!). If there is a visible tail pointing to a speaker in the same panel, set `has_tail: true` and `tail_point: [y, x]` (integers 0-1000, Y FIRST then X) to the EXACT TIP of the drawn tail right next to the speaker's mouth/head (OUTSIDE `box_2d`, within the same panel). For `caption`, `floating_text`, or off-panel voices with NO visible tail, set `has_tail: false` and `tail_point: []`.",
       "8. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
     ].join("\n");
 
@@ -171,23 +173,35 @@ export async function POST(request: NextRequest) {
                   },
                   shape: {
                     type: "STRING",
-                    enum: ["oval", "rounded_rect", "cloud", "burst", "caption"],
+                    enum: [
+                      "oval",
+                      "rounded_rect",
+                      "cloud",
+                      "burst",
+                      "wavy",
+                      "caption",
+                      "floating_text",
+                    ],
                   },
                   bg_color: {
                     type: "STRING",
-                    description: "Hex fill color of the original bubble/caption, e.g. #ffffff or #fef08a",
+                    description:
+                      "Hex fill color of the original bubble/caption, e.g. #ffffff, #111111 (black bubble!), #fef08a",
                   },
                   text_color: {
                     type: "STRING",
-                    description: "Hex text color, e.g. #09090b or #ffffff",
+                    description:
+                      "Hex text color, e.g. #09090b, #ffffff, or #b91c1c (red text!)",
                   },
                   border_color: {
                     type: "STRING",
-                    description: "Hex border color, e.g. #09090b",
+                    description:
+                      "Hex border color, e.g. #09090b, #dc2626 (red border!), #52525b",
                   },
                   has_tail: {
                     type: "BOOLEAN",
-                    description: "true ONLY if this bubble has a visible tail/pointer aiming at a speaker",
+                    description:
+                      "true ONLY if this bubble has a visible tail/pointer aiming at a speaker",
                   },
                   tail_point: {
                     type: "ARRAY",
@@ -203,6 +217,7 @@ export async function POST(request: NextRequest) {
                   "shape",
                   "bg_color",
                   "text_color",
+                  "border_color",
                   "has_tail",
                   "tail_point",
                 ],
@@ -310,7 +325,11 @@ export async function POST(request: NextRequest) {
         const bubbles: AiBubbleResult[] = [];
         for (const item of parsed.bubbles || []) {
           const box = item.box_2d;
-          const text = (item.text || "").trim();
+          // Limpar hifens acidentais de quebra de linha ("CONSE- GUIMOS" -> "CONSEGUIMOS") e "P" solto de ? mal lido
+          const text = (item.text || "")
+            .trim()
+            .replace(/([A-Za-zÀ-ÿ])-\s+([A-Za-zÀ-ÿ])/g, "$1$2")
+            .replace(/\s+P(?=\s+[A-ZÀ-Ý])/g, "?");
           if (!Array.isArray(box) || box.length !== 4 || !text) continue;
 
           const ymin = Math.max(0, Math.min(1000, Number(box[0]))) / 1000;
@@ -323,11 +342,13 @@ export async function POST(request: NextRequest) {
           if (w <= 0 || h <= 0 || w > 0.92 || h > 0.7) continue;
 
           let tailPoint: { x: number; y: number } | undefined;
-          const isCaption =
-            item.kind === "narration" || item.shape === "caption";
+          const isNoTailShape =
+            item.kind === "narration" ||
+            item.shape === "caption" ||
+            item.shape === "floating_text";
           if (
             item.has_tail !== false &&
-            !isCaption &&
+            !isNoTailShape &&
             Array.isArray(item.tail_point) &&
             item.tail_point.length === 2
           ) {

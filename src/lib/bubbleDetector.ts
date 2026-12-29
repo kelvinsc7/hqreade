@@ -13,7 +13,9 @@ export type BubbleShape =
   | "rounded_rect"
   | "cloud"
   | "burst"
-  | "caption";
+  | "wavy"
+  | "caption"
+  | "floating_text";
 
 export interface BubbleBox {
   /** Coordenadas normalizadas (0..1) relativas à imagem da página */
