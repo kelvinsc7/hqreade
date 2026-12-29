@@ -2675,7 +2675,7 @@ export function ComicBookReader({
                             pageOffsetX={bookTappedBubble.offsetX}
                             zoomFactor={bubbleZoomFactor}
                             dragOffset={popoutOffset}
-                            topSafeMargin={showHud ? 54 : 8}
+                            topSafeMargin={8}
                             onPointerDown={handlePopoutPointerDown}
                             onPointerMove={handlePopoutPointerMove}
                             onPointerUp={handlePopoutPointerUp}
@@ -2858,7 +2858,7 @@ export function ComicBookReader({
                     pageH={panelStageSize.h}
                     zoomFactor={bubbleZoomFactor}
                     dragOffset={popoutOffset}
-                    topSafeMargin={showHud ? 58 : 8}
+                    topSafeMargin={8}
                     onPointerDown={handlePopoutPointerDown}
                     onPointerMove={handlePopoutPointerMove}
                     onPointerUp={handlePopoutPointerUp}

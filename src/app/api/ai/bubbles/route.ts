@@ -113,9 +113,9 @@ export async function POST(request: NextRequest) {
       translateToPt
         ? "4. Transcribe the text inside each bubble and translate it into natural, fluent Brazilian Portuguese (PT-BR). Reconstruct any blurry or low-resolution letters accurately using comic dialogue context."
         : "4. Transcribe the exact text inside each bubble cleanly in its original language (often Portuguese or English). When a scan is blurry or pixelated, carefully reconstruct the real words from context so the sentence makes natural sense.",
-      "5. Classify `kind` ('speech', 'thought', 'narration', 'shout') AND `shape` to FAITHFULLY match the drawn contour of the original bubble: 'oval' (classic rounded ellipse speech), 'rounded_rect' (rectangular with rounded corners), 'cloud' (fluffy scalloped thought bubble), 'burst' (jagged/spiky shout, explosion, or radio/electronic bubble), or 'caption' (sharp rectangular narration box).",
-      "6. Detect the original bubble colors as hex codes: `bg_color` (fill color of the bubble/caption, e.g. '#ffffff' white, '#fef08a' yellow narration, '#18181b' black caption, '#fbcfe8' pink, '#dbeafe' light blue), `text_color` ('#09090b' dark or '#ffffff' white), and `border_color` (e.g. '#09090b' black or '#dc2626' red).",
-      "7. SPEAKER TAIL DETECTION (CRITICAL): Look closely at the drawn tail/pointer coming out of this bubble. If the bubble points to a character who is speaking/thinking/shouting, set `has_tail: true` and `tail_point: [y, x]` (integers 0-1000, Y FIRST then X) to the EXACT TIP of the drawn tail or the speaking character's mouth/head that the tail aims at. `tail_point` MUST be OUTSIDE `box_2d` (pointing toward the speaker). If it is a narration box (`caption`) or off-panel voice with NO speaker tail, set `has_tail: false` and `tail_point: []`.",
+      "5. Classify `kind` ('speech', 'thought', 'narration', 'shout') AND `shape` to FAITHFULLY match the drawn contour of the original bubble: 'oval' (classic smooth speech balloon — use 'oval' for normal speech!), 'rounded_rect' (rectangular with rounded corners), 'cloud' (ONLY if it literally has puffy scalloped cloud edges AND round thought dots ○ ○ •), 'burst' (jagged/spiky shout or explosion), or 'caption' (sharp rectangular narration box).",
+      "6. Detect the original bubble colors as hex codes: `bg_color` (fill color, e.g. '#ffffff' white, '#fef08a' yellow narration, '#18181b' black caption, '#fbcfe8' pink, '#dbeafe' light blue), `text_color` ('#09090b' dark or '#ffffff' white), and `border_color` (e.g. '#09090b' black or '#dc2626' red).",
+      "7. SPEAKER TAIL DETECTION (CRITICAL): Look closely at the drawn tail/pointer coming out of this bubble. A tail ALWAYS points to a character INSIDE THE SAME PANEL (never across a panel border into another panel!). If there is a visible tail pointing to a speaker in the same panel, set `has_tail: true` and `tail_point: [y, x]` (integers 0-1000, Y FIRST then X) to the EXACT TIP of the drawn tail right next to the speaker's mouth/head (OUTSIDE `box_2d`, within the same panel). If it is a narration box (`caption`) or off-panel voice with NO visible tail, set `has_tail: false` and `tail_point: []`.",
       "8. If there are NO speech bubbles or narration boxes on this page (e.g. cover or silent splash page), return an empty `bubbles` array.",
     ].join("\n");
 
@@ -336,10 +336,11 @@ export async function POST(request: NextRequest) {
             const tx =
               Math.max(0, Math.min(1000, Number(item.tail_point[1]))) / 1000;
             if (Number.isFinite(tx) && Number.isFinite(ty)) {
-              // Validar que o ponto não é idêntico ao centro do balão (deve apontar para fora/borda em direção a quem fala)
-              const cx = xmin + w / 2;
-              const cy = ymin + h / 2;
-              if (Math.hypot(tx - cx, ty - cy) > 0.02) {
+              // Validar distância razoável da borda do balão (evita ponta atravessando para outro quadro!)
+              const nearX = Math.max(xmin, Math.min(xmax, tx));
+              const nearY = Math.max(ymin, Math.min(ymax, ty));
+              const edgeDist = Math.hypot(tx - nearX, ty - nearY);
+              if (edgeDist > 0.008 && edgeDist < 0.24) {
                 tailPoint = { x: tx, y: ty };
               }
             }
@@ -375,6 +376,45 @@ export async function POST(request: NextRequest) {
             borderColor: validHex(item.border_color),
             tailPoint,
             index: bubbles.length,
+          });
+        }
+
+        // Ordenar balões RIGOROSAMENTE quadro por quadro (evita pular do quadro da esquerda para a direita no meio!)
+        if (panels.length > 1 && bubbles.length > 1) {
+          const getPanelIdx = (b: AiBubbleResult): number => {
+            const cx = b.x + b.w / 2;
+            const cy = b.y + b.h / 2;
+            const inside = panels.findIndex(
+              (p) =>
+                cx >= p.x - 0.02 &&
+                cx <= p.x + p.w + 0.02 &&
+                cy >= p.y - 0.02 &&
+                cy <= p.y + p.h + 0.02
+            );
+            if (inside >= 0) return inside;
+            let bestIdx = 0;
+            let bestDist = Infinity;
+            for (let i = 0; i < panels.length; i++) {
+              const p = panels[i];
+              const d = Math.hypot(p.x + p.w / 2 - cx, p.y + p.h / 2 - cy);
+              if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+              }
+            }
+            return bestIdx;
+          };
+
+          bubbles.sort((a, b) => {
+            const pa = getPanelIdx(a);
+            const pb = getPanelIdx(b);
+            if (pa !== pb) return pa - pb;
+            // Dentro do mesmo quadro: de cima para baixo; se na mesma faixa vertical, esquerda para direita
+            if (Math.abs(a.y - b.y) > 0.045) return a.y - b.y;
+            return a.x - b.x;
+          });
+          bubbles.forEach((b, idx) => {
+            b.index = idx;
           });
         }
 

@@ -16,7 +16,7 @@ function getRedisConfig(): { url: string; token: string } | null {
 export function buildAiComicCacheKey(comicId: string, lang: string): string {
   const safeId = comicId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
   const safeLang = lang === "pt" ? "pt" : "orig";
-  return `hqread:ai-cache:v4:${safeId}:${safeLang}`;
+  return `hqread:ai-cache:v5:${safeId}:${safeLang}`;
 }
 
 export async function getAllCachedAiPagesFromRedis(

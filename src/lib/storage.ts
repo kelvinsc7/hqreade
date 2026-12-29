@@ -395,8 +395,8 @@ export function clearSagaRatingOverrides(fileId: string): void {
 
 /* ==================== CACHE PERSISTENTE DE BALÕES E QUADROS IA ==================== */
 
-const KEY_AI_PAGE_INDEX = "hqread_ai_page_index_v4";
-const KEY_AI_PAGE_PREFIX = "hqread_ai_page_v4:";
+const KEY_AI_PAGE_INDEX = "hqread_ai_page_index_v5";
+const KEY_AI_PAGE_PREFIX = "hqread_ai_page_v5:";
 const MAX_CACHED_AI_COMICS = 12;
 
 export interface CachedAiBubble {
