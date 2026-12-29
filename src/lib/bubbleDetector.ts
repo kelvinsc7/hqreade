@@ -589,7 +589,7 @@ export function sampleBubbleStyleFromCanvas(
     return [data[idx], data[idx + 1], data[idx + 2]];
   };
 
-  // 1. Amostrar núcleo interno (24%..76%) para evitar arte de fundo fora do oval
+  // 1. Amostrar núcleo interno (28%..72%) para evitar arte/capas/armaduras fora do oval
   const samples: [number, number, number][] = [];
   const cols = 16;
   const rows = 12;
@@ -599,12 +599,13 @@ export function sampleBubbleStyleFromCanvas(
   let coloredR = 0;
   let coloredG = 0;
   let coloredB = 0;
-  let redInkCount = 0;
+  let totalInkPixels = 0;
+  let redInkPixels = 0;
 
   for (let r = 0; r < rows; r++) {
-    const ny = 0.24 + (r / (rows - 1)) * 0.52;
+    const ny = 0.28 + (r / (rows - 1)) * 0.44;
     for (let c = 0; c < cols; c++) {
-      const nx = 0.24 + (c / (cols - 1)) * 0.52;
+      const nx = 0.28 + (c / (cols - 1)) * 0.44;
       const [pr, pg, pb] = pixelAt(nx * bw, ny * bh);
       samples.push([pr, pg, pb]);
 
@@ -625,8 +626,12 @@ export function sampleBubbleStyleFromCanvas(
         coloredB += pb;
       }
 
-      if (pr > 125 && pr - pg > 42 && pr - pb > 42) {
-        redInkCount++;
+      // Contar pixels de TINTA (letras escuras dentro de balão claro) e quantos deles são vinho/vermelho (ex: Homem de Ferro)
+      if (lum < 0.58) {
+        totalInkPixels++;
+        if (pr >= 65 && pr - pg >= 22 && pr - pb >= 22) {
+          redInkPixels++;
+        }
       }
     }
   }
@@ -644,8 +649,6 @@ export function sampleBubbleStyleFromCanvas(
   let isDarkBg = false;
 
   if (whiteRatio >= 0.28) {
-    // Mesmo em balões pequenos (ex: "AHAM!") onde parte da caixa pega parede atrás,
-    // >= 28% de branco puro no núcleo garante 100% que é um balão BRANCO!
     bgColor = "#ffffff";
   } else if (coloredRatio >= 0.38) {
     bgR = coloredR / coloredLightCount;
@@ -659,42 +662,26 @@ export function sampleBubbleStyleFromCanvas(
     bgB = 17;
     isDarkBg = true;
   } else {
-    // Ambíguo / canvas ainda carregando -> branco limpo por padrão
     bgColor = "#ffffff";
   }
 
-  // 2. Cor do texto: SEMPRE nítida (preto puro, branco puro ou vermelho vivo — nunca cinza lavado!)
-  let textColor = isDarkBg ? "#ffffff" : "#09090b";
-  if (!isDarkBg && redInkCount >= Math.max(4, total * 0.04)) {
-    textColor = "#b91c1c";
-  }
+  // 2. Cor do texto: só usa vermelho/vinho se >= 45% dos pixels de TINTA das letras no centro forem vermelhos/vinho!
+  // Isso reconhece o vinho escuro do Homem de Ferro E ignora capas/armaduras vermelhas fora do balão!
+  const isRedLettering =
+    !isDarkBg && totalInkPixels >= 4 && redInkPixels / totalInkPixels >= 0.45;
 
-  // 3. Cor da borda: verificar borda vermelha (ex: Homem de Ferro / caixas vermelhas)
-  let redBorderHits = 0;
-  let borderSamples = 0;
-  for (let i = 0; i < 24; i++) {
-    const t = 0.12 + (i / 23) * 0.76;
-    const edgeCoords: [number, number][] = [
-      [t * bw, 1],
-      [t * bw, bh - 2],
-      [1, t * bh],
-      [bw - 2, t * bh],
-    ];
-    for (const [ex, ey] of edgeCoords) {
-      const [er, eg, eb] = pixelAt(ex, ey);
-      borderSamples++;
-      if (er > 135 && er - eg > 48 && er - eb > 48) {
-        redBorderHits++;
-      }
-    }
-  }
+  const textColor = isDarkBg
+    ? "#ffffff"
+    : isRedLettering
+      ? "#991b1b"
+      : "#09090b";
 
-  const borderColor =
-    redBorderHits >= borderSamples * 0.08 || textColor === "#b91c1c"
-      ? "#dc2626"
-      : isDarkBg
-        ? "#52525b"
-        : "#09090b";
+  // 3. Cor da borda: acompanha a tinta vermelha/vinho (sem amostrar cantos externos que pegam capas vermelhas!)
+  const borderColor = isRedLettering
+    ? "#b91c1c"
+    : isDarkBg
+      ? "#52525b"
+      : "#09090b";
 
   // 4. Caixa retangular vs. oval: só confia nos 4 cantos em balões CLAROS (evita falso-positivo em balão preto sobre fundo escuro!)
   let isRectangularBox = false;
