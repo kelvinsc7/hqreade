@@ -144,9 +144,15 @@ export function ComicBubblePopout({
           ? "burst"
           : "oval");
 
-  // Corrigir confusão entre caixa quadrada (caption), balão oval e balão ondulado usando os 4 cantos reais da imagem!
+  // Corrigir confusão entre caixa quadrada (caption), balão oval, balão eletrônico (Homem de Ferro) e ondulado
   if (sampled && shape !== "floating_text") {
-    if (sampled.isRectangularBox && (shape === "oval" || shape === "wavy" || shape === "cloud")) {
+    if (sampled.textColor === "#991b1b" && shape === "oval") {
+      // Falas eletrônicas/armadura (ex: Homem de Ferro) usam retângulo arredondado!
+      shape = "rounded_rect";
+    } else if (
+      sampled.isRectangularBox &&
+      (shape === "oval" || shape === "wavy" || shape === "cloud")
+    ) {
       shape = "caption";
     } else if (shape === "caption" && !sampled.isRectangularBox) {
       shape = "oval";

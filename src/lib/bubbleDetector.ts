@@ -589,10 +589,9 @@ export function sampleBubbleStyleFromCanvas(
     return [data[idx], data[idx + 1], data[idx + 2]];
   };
 
-  // 1. Amostrar núcleo interno (28%..72%) para evitar arte/capas/armaduras fora do oval
-  const samples: [number, number, number][] = [];
-  const cols = 16;
-  const rows = 12;
+  // 1. Amostrar TODOS os pixels (passo denso) no núcleo interno (24%..76%)
+  // para capturar inclusive fontes finas/itálicas (como o vinho/marrom-avermelhado do Homem de Ferro!)
+  let total = 0;
   let whiteCount = 0;
   let blackCount = 0;
   let coloredLightCount = 0;
@@ -600,46 +599,56 @@ export function sampleBubbleStyleFromCanvas(
   let coloredG = 0;
   let coloredB = 0;
   let totalInkPixels = 0;
-  let redInkPixels = 0;
+  let inkRG = 0;
+  let inkRB = 0;
+  let redTintedInkPixels = 0;
 
-  for (let r = 0; r < rows; r++) {
-    const ny = 0.28 + (r / (rows - 1)) * 0.44;
-    for (let c = 0; c < cols; c++) {
-      const nx = 0.28 + (c / (cols - 1)) * 0.44;
-      const [pr, pg, pb] = pixelAt(nx * bw, ny * bh);
-      samples.push([pr, pg, pb]);
+  const x0 = Math.floor(bw * 0.24);
+  const x1 = Math.max(x0 + 1, Math.ceil(bw * 0.76));
+  const y0 = Math.floor(bh * 0.24);
+  const y1 = Math.max(y0 + 1, Math.ceil(bh * 0.76));
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 48));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 36));
+
+  for (let py = y0; py < y1; py += stepY) {
+    for (let px = x0; px < x1; px += stepX) {
+      const [pr, pg, pb] = pixelAt(px, py);
+      total++;
 
       const maxC = Math.max(pr, pg, pb);
       const minC = Math.min(pr, pg, pb);
       const sat = maxC - minC;
       const lum = (0.2126 * pr + 0.7152 * pg + 0.0722 * pb) / 255;
 
-      if (lum > 0.82 && sat < 38) {
+      if (lum > 0.8 && sat < 40) {
         whiteCount++;
       } else if (lum < 0.16 && sat < 35) {
         blackCount++;
-      } else if (lum > 0.62 && sat >= 38) {
-        // Balões/caixas coloridas (amarelo, rosa, azul claro, verde claro)
+      } else if (lum > 0.62 && sat >= 40) {
         coloredLightCount++;
         coloredR += pr;
         coloredG += pg;
         coloredB += pb;
       }
 
-      // Contar pixels de TINTA (letras escuras dentro de balão claro) e quantos deles são vinho/vermelho (ex: Homem de Ferro)
-      if (lum < 0.58) {
+      // Pixels de tinta das letras (inclui antialiasing de fontes finas/itálicas até lum < 0.74)
+      if (lum < 0.74) {
         totalInkPixels++;
-        if (pr >= 65 && pr - pg >= 22 && pr - pb >= 22) {
-          redInkPixels++;
+        const rg = pr - pg;
+        const rb = pr - pb;
+        inkRG += rg;
+        inkRB += rb;
+        if (rg >= 12 && rb >= 12) {
+          redTintedInkPixels++;
         }
       }
     }
   }
 
-  const total = samples.length;
-  const whiteRatio = whiteCount / total;
-  const blackRatio = blackCount / total;
-  const coloredRatio = coloredLightCount / total;
+  const safeTotal = Math.max(1, total);
+  const whiteRatio = whiteCount / safeTotal;
+  const blackRatio = blackCount / safeTotal;
+  const coloredRatio = coloredLightCount / safeTotal;
 
   // Decisão limpa de cor de fundo (nunca assume marrom/cinza sujo de parede!)
   let bgColor = "#ffffff";
@@ -665,10 +674,16 @@ export function sampleBubbleStyleFromCanvas(
     bgColor = "#ffffff";
   }
 
-  // 2. Cor do texto: só usa vermelho/vinho se >= 45% dos pixels de TINTA das letras no centro forem vermelhos/vinho!
-  // Isso reconhece o vinho escuro do Homem de Ferro E ignora capas/armaduras vermelhas fora do balão!
+  // 2. Cor do texto: média de (R-G) e (R-B) nos pixels de tinta do miolo!
+  // Em letras pretas normais, avgRG ≈ 0 e avgRB ≈ 0; na fonte vinho/vermelha do Homem de Ferro, avgRG >= 11 e >= 40% das letras têm tom avermelhado!
+  const avgInkRG = totalInkPixels > 0 ? inkRG / totalInkPixels : 0;
+  const avgInkRB = totalInkPixels > 0 ? inkRB / totalInkPixels : 0;
   const isRedLettering =
-    !isDarkBg && totalInkPixels >= 4 && redInkPixels / totalInkPixels >= 0.45;
+    !isDarkBg &&
+    totalInkPixels >= 6 &&
+    avgInkRG >= 11 &&
+    avgInkRB >= 11 &&
+    redTintedInkPixels / totalInkPixels >= 0.4;
 
   const textColor = isDarkBg
     ? "#ffffff"
