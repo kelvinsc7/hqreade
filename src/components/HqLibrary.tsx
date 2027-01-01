@@ -809,6 +809,7 @@ export function HqLibrary() {
           <button
             onClick={() => {
               setActiveTab("library");
+              setLibraryView("catalog");
               setBreadcrumbs([]);
               setCurrentFolderId(rootFolderId);
               setFolderFilter("");

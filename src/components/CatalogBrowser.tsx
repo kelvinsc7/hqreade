@@ -79,6 +79,7 @@ export function CatalogBrowser({
 }: CatalogBrowserProps) {
   const [catalog, setCatalog] = useState<CatalogData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retryCount, setRetryCount] = useState(0);
 
   const [mode, setMode] = useState<CatalogViewMode>("heroes");
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(
@@ -98,7 +99,8 @@ export function CatalogBrowser({
 
   useEffect(() => {
     let mounted = true;
-    loadCatalog().then((data) => {
+    setLoading(true);
+    loadCatalog(retryCount > 0).then((data) => {
       if (mounted) {
         setCatalog(data);
         setLoading(false);
@@ -107,7 +109,7 @@ export function CatalogBrowser({
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [retryCount]);
 
   const getThumbUrl = (fileId: string) => {
     const params = apiKey ? `?apiKey=${encodeURIComponent(apiKey)}` : "";
@@ -269,9 +271,17 @@ export function CatalogBrowser({
 
   if (!catalog) {
     return (
-      <div className="rounded-2xl bg-zinc-900 border border-zinc-800 p-6 text-center text-sm text-zinc-400">
-        Catálogo indexado não encontrado. Use o modo &ldquo;Pastas do Drive&rdquo;
-        ou rode <code className="text-zinc-200">npm run index:drive</code>.
+      <div className="rounded-2xl bg-zinc-900 border border-zinc-800 p-6 text-center space-y-3">
+        <p className="text-sm text-zinc-300">
+          Não foi possível carregar o catálogo por eras agora (conexão instável).
+        </p>
+        <button
+          type="button"
+          onClick={() => setRetryCount((c) => c + 1)}
+          className="inline-flex items-center gap-2 px-4 h-9 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold active:scale-95 transition"
+        >
+          <span>Tentar carregar novamente</span>
+        </button>
       </div>
     );
   }

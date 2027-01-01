@@ -131,15 +131,101 @@ export interface MatchedCatalogIssue {
   series: CatalogSeries;
 }
 
-let cachedCatalogPromise: Promise<CatalogData | null> | null = null;
+const CATALOG_CACHE_NAME = "hqread-catalog-v1";
+const CATALOG_URL = "/catalog.json";
 
-export function loadCatalog(): Promise<CatalogData | null> {
-  if (!cachedCatalogPromise) {
-    cachedCatalogPromise = fetch("/catalog.json")
-      .then((res) => (res.ok ? (res.json() as Promise<CatalogData>) : null))
-      .catch(() => null);
+let cachedCatalogData: CatalogData | null = null;
+let inFlightCatalogPromise: Promise<CatalogData | null> | null = null;
+
+async function readCatalogFromBrowserCache(): Promise<CatalogData | null> {
+  if (typeof window === "undefined" || !("caches" in window)) return null;
+  try {
+    const cache = await caches.open(CATALOG_CACHE_NAME);
+    const cachedRes = await cache.match(CATALOG_URL);
+    if (!cachedRes || !cachedRes.ok) return null;
+    const data = (await cachedRes.json()) as CatalogData;
+    if (data && Array.isArray(data.series)) return data;
+  } catch {
+    // Ignore Cache API errors (e.g. private browsing)
   }
-  return cachedCatalogPromise;
+  return null;
+}
+
+async function fetchCatalogWithRetry(
+  retries = 2
+): Promise<CatalogData | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(CATALOG_URL, { cache: "no-cache" });
+      if (res.ok) {
+        const clone = res.clone();
+        const data = (await res.json()) as CatalogData;
+        if (data && Array.isArray(data.series)) {
+          if (typeof window !== "undefined" && "caches" in window) {
+            caches
+              .open(CATALOG_CACHE_NAME)
+              .then((c) => c.put(CATALOG_URL, clone))
+              .catch(() => {});
+          }
+          return data;
+        }
+      }
+    } catch {
+      // Transient network / PWA wake-up failure — retry
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+  return null;
+}
+
+export function loadCatalog(forceRetry = false): Promise<CatalogData | null> {
+  if (!forceRetry && cachedCatalogData) {
+    return Promise.resolve(cachedCatalogData);
+  }
+  if (!forceRetry && inFlightCatalogPromise) {
+    return inFlightCatalogPromise;
+  }
+
+  const run = (async (): Promise<CatalogData | null> => {
+    // 1. Se já existe no Cache Storage local do navegador, entrega na hora (instantâneo e funciona offline!)
+    //    e atualiza silenciosamente em segundo plano.
+    if (!forceRetry) {
+      const localCached = await readCatalogFromBrowserCache();
+      if (localCached) {
+        cachedCatalogData = localCached;
+        // Atualização silenciosa em segundo plano
+        fetchCatalogWithRetry(0)
+          .then((fresh) => {
+            if (fresh) cachedCatalogData = fresh;
+          })
+          .catch(() => {});
+        return localCached;
+      }
+    }
+
+    // 2. Buscar da rede com retry automático (nunca trava em null!)
+    const fresh = await fetchCatalogWithRetry(2);
+    if (fresh) {
+      cachedCatalogData = fresh;
+      return fresh;
+    }
+
+    // 3. Fallback final: tentar ler do cache local mesmo em forceRetry
+    const fallbackCached = await readCatalogFromBrowserCache();
+    if (fallbackCached) {
+      cachedCatalogData = fallbackCached;
+      return fallbackCached;
+    }
+
+    return null;
+  })().finally(() => {
+    inFlightCatalogPromise = null;
+  });
+
+  inFlightCatalogPromise = run;
+  return run;
 }
 
 function norm(str: string): string {
